@@ -79,19 +79,25 @@ class MainActivity : AppCompatActivity() {
     private class ScrollbarTouchBridge {
         data class Bounds(
             val scope: String, val right: Float, val top: Float, val bottom: Float,
-            val viewportWidth: Float, val viewportHeight: Float
+            val viewportWidth: Float, val viewportHeight: Float,
+            // The whole bar: its track (top to bottom) and drawn width.
+            val trackTop: Float, val trackBottom: Float, val barWidth: Float
         )
         @Volatile var bounds: Bounds? = null
 
         @JavascriptInterface
         fun report(scope: String, right: Float, top: Float, bottom: Float,
-                   viewportWidth: Float, viewportHeight: Float) {
+                   viewportWidth: Float, viewportHeight: Float,
+                   trackTop: Float, trackBottom: Float, barWidth: Float) {
             if (scope != "chat" && scope != "root") return
             if (!right.isFinite() || !top.isFinite() || !bottom.isFinite() ||
                 !viewportWidth.isFinite() || !viewportHeight.isFinite() ||
+                !trackTop.isFinite() || !trackBottom.isFinite() || !barWidth.isFinite() ||
                 viewportWidth < 1 || viewportHeight < 1 || bottom <= top ||
-                bottom - top > viewportHeight + 40 || right < 1 || right > viewportWidth + 1) return
-            bounds = Bounds(scope, right, top, bottom, viewportWidth, viewportHeight)
+                bottom - top > viewportHeight + 40 || right < 1 || right > viewportWidth + 1 ||
+                trackBottom <= trackTop || barWidth <= 0 || barWidth > 64) return
+            bounds = Bounds(scope, right, top, bottom, viewportWidth, viewportHeight,
+                trackTop, trackBottom, barWidth)
         }
         @JavascriptInterface
         fun clear() { bounds = null }
@@ -186,6 +192,15 @@ class MainActivity : AppCompatActivity() {
         }
 
     companion object {
+        // Scroll bar grab zone width (CSS px), measured in from the right edge
+        // of the scroll bar. Used by both the app and the page, so this is the
+        // one number to tune: smaller leaves more room for buttons near the bar,
+        // larger makes the bar easier to grab.
+        private const val SCROLLBAR_GRAB_WIDTH = 20
+        // Extra room (CSS px) above and below the thumb, inside the bar
+        // itself, that still grabs it. Covers small differences between where
+        // the page thinks the thumb is and where Chromium draws it.
+        private const val SCROLLBAR_THUMB_SLACK = 24
         const val EXTRA_RELOAD = "extra_reload"
         private const val TAG = "MainActivity"
         private const val SETTINGS_TAG = "kiTavern_settings_overlay"
@@ -1057,15 +1072,26 @@ class MainActivity : AppCompatActivity() {
                 null
             )
         }
-        fun thumbPress(event: MotionEvent): ScrollbarTouchBridge.Bounds? {
+        // A press in the scroll bar itself, but well away from the thumb.
+        // Swallowed whole, so Chromium can't start its own (uncoloured, stiff)
+        // drag or page jump from there.
+        var scrollbarSwallow = false
+        // ACTION_DOWN on the scroll bar: THUMB starts our (blue) drag, STRIP is
+        // swallowed, null is anything else (goes to the page as normal).
+        fun thumbPress(event: MotionEvent): Pair<ScrollbarTouchBridge.Bounds, Boolean>? {
             if (!UrlValidator.isValid(view.url) || view.width <= 0 || view.height <= 0) return null
-            val bounds = scrollbarBridge.bounds ?: return null
-            val x = event.x * bounds.viewportWidth / view.width
-            val y = event.y * bounds.viewportHeight / view.height
-            return bounds.takeIf {
-                x >= it.right - 32f && x <= it.right + 3f &&
-                    y >= it.top && y <= it.bottom
-            }
+            val b = scrollbarBridge.bounds ?: return null
+            val x = event.x * b.viewportWidth / view.width
+            val y = event.y * b.viewportHeight / view.height
+            // On the thumb (b.top..b.bottom already include its tolerance),
+            // anywhere from the grab zone's left edge to the screen's right edge.
+            if (x >= b.right - SCROLLBAR_GRAB_WIDTH && y >= b.top && y <= b.bottom) return b to true
+            val inBar = x >= b.right - b.barWidth - 2f && x <= b.right + 3f &&
+                y >= b.trackTop && y <= b.trackBottom
+            if (!inBar) return null
+            // In the bar itself and close to the thumb: still grabs it.
+            if (y >= b.top - SCROLLBAR_THUMB_SLACK && y <= b.bottom + SCROLLBAR_THUMB_SLACK) return b to true
+            return b to false
         }
         view.setOnTouchListener { _, event ->
             // Intercept at the Android View boundary *before* Chromium can claim
@@ -1098,8 +1124,19 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@setOnTouchListener true
             }
+            if (scrollbarSwallow) {
+                if (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL) scrollbarSwallow = false
+                return@setOnTouchListener true
+            }
             if (event.actionMasked == MotionEvent.ACTION_DOWN && event.pointerCount == 1) {
-                val hit = thumbPress(event)
+                val press = thumbPress(event)
+                if (press != null && !press.second) {
+                    scrollbarSwallow = true
+                    view.flingScroll(0, 0)
+                    return@setOnTouchListener true
+                }
+                val hit = press?.first
                 if (hit != null) {
                     nativeScrollbarTouch = true
                     nativeScrollbarPointerId = event.getPointerId(0)
@@ -1758,10 +1795,13 @@ class MainActivity : AppCompatActivity() {
                     if (!track) { bridge.clear(); return; }
                     var thumb = thumbGeometry(track);
                     var tolerance = thumbVerticalTolerance(track, thumb);
+                    var barWidth = parseFloat(getComputedStyle(track.el,
+                        '::-webkit-scrollbar').width) || 12;
                     bridge.report(track.isRoot ? 'root' : 'chat', track.right,
                         thumb.top - tolerance,
                         thumb.top + thumb.height + tolerance,
-                        innerWidth, innerHeight);
+                        innerWidth, innerHeight,
+                        track.top, track.top + track.height, barWidth);
                 }
                 function scheduleNativeGeometry() {
                     if (!nativeGeometryFrame)
@@ -1810,7 +1850,7 @@ class MainActivity : AppCompatActivity() {
 
                 // A wide horizontal tolerance remains useful on touchscreens, but
                 // a drag must start ON THE THUMB, never elsewhere in its track.
-                var grabZoneWidth = 32;
+                var grabZoneWidth = $SCROLLBAR_GRAB_WIDTH; // set in Kotlin (SCROLLBAR_GRAB_WIDTH)
                 // Tiny thumbs get more vertical grab tolerance; large thumbs
                 // are already easy to hit and get almost none.
                 function thumbVerticalTolerance(track, thumb) {
