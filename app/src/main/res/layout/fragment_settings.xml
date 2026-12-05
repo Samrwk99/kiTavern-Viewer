@@ -225,6 +225,77 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content" />
 
+        <!-- Saved logins for servers that ask for a username and password. -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Saved Logins"
+            android:textSize="16sp"
+            android:textColor="?android:attr/textColorSecondary"
+            android:layout_marginTop="24dp"
+            android:layout_marginBottom="4dp"/>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="For servers that ask for a username and password. Tap a login to see or change it."
+            android:textSize="12sp"
+            android:textColor="?android:attr/textColorHint"
+            android:layout_marginBottom="8dp"/>
+
+        <LinearLayout
+            android:id="@+id/savedLoginsList"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"/>
+
+        <Button
+            android:id="@+id/buttonAddLogin"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Add login"
+            android:minHeight="48dp"
+            android:layout_marginTop="8dp"/>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Excluded sites"
+            android:textSize="14sp"
+            android:textColor="?android:attr/textColorSecondary"
+            android:layout_marginTop="16dp"
+            android:layout_marginBottom="4dp"/>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Sites you chose never to save a login for."
+            android:textSize="12sp"
+            android:textColor="?android:attr/textColorHint"
+            android:layout_marginBottom="4dp"/>
+
+        <LinearLayout
+            android:id="@+id/excludedSitesList"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"/>
+
+        <Button
+            android:id="@+id/buttonClearLogins"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Clear saved logins"
+            android:minHeight="48dp"
+            android:layout_marginTop="16dp"/>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Removes all saved login credentials and clears excluded sites.\nYou stay logged in until the app is closed."
+            android:textSize="12sp"
+            android:textColor="?android:attr/textColorHint"
+            android:layout_marginTop="4dp"/>
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

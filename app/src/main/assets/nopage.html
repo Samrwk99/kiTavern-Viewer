@@ -6,13 +6,120 @@ body{background-color:#1a1a2e;color:#6d4aff;text-align:center;
 font-family:sans-serif;padding-top:35%;margin:0;}
 h2{font-size:5vmin;}
 p{color:#888;font-size:1.8vmin;}
+#reason{color:#aaa;font-size:2.4vmin;margin:0 8%;}
+#code{color:#666;font-size:1.6vmin;}
 </style></head>
 <body>
 <h2>No Connection</h2>
+<p id="reason"></p>
 <p id="targetUrl"></p>
+<p id="code"></p>
 <script>
-var url = new URLSearchParams(window.location.search).get('url');
+var params = new URLSearchParams(window.location.search);
+var url = params.get('url');
+var error = params.get('error') || '';
+// Plain-English versions of the errors Android would have shown.
+var reasons = {
+    'ERR_CONNECTION_REFUSED': 'The server isn’t running or refused the connection.',
+    'ERR_CONNECTION_RESET': 'The connection to the server was interrupted.',
+    'ERR_CONNECTION_CLOSED': 'The server closed the connection.',
+    'ERR_CONNECTION_ABORTED': 'The connection to the server was interrupted.',
+    'ERR_CONNECTION_FAILED': 'Couldn’t connect to the server.',
+    'ERR_CONNECTION_TIMED_OUT': 'The server took too long to respond.',
+    'ERR_TIMED_OUT': 'The server took too long to respond.',
+    'ERR_EMPTY_RESPONSE': 'The server sent back nothing.',
+    'ERR_ADDRESS_UNREACHABLE': 'The server’s address can’t be reached.',
+    'ERR_NAME_NOT_RESOLVED': 'Couldn’t find the server’s address.',
+    'ERR_NAME_RESOLUTION_FAILED': 'Couldn’t find the server’s address.',
+    'ERR_INTERNET_DISCONNECTED': 'This phone is offline.',
+    'ERR_NETWORK_CHANGED': 'The network changed while loading.',
+    'ERR_PROXY_CONNECTION_FAILED': 'Couldn’t connect through the proxy.',
+    'ERR_CERT_AUTHORITY_INVALID': 'The server’s security certificate isn’t trusted.',
+    'ERR_CERT_COMMON_NAME_INVALID': 'The server’s security certificate doesn’t match its address.',
+    'ERR_CERT_DATE_INVALID': 'The server’s security certificate has expired or isn’t valid yet.',
+    'ERR_CERT_INVALID': 'The server’s security certificate isn’t valid.',
+    'ERR_SSL_PROTOCOL_ERROR': 'A secure connection to the server couldn’t be made.',
+    'ERR_CLEARTEXT_NOT_PERMITTED': 'Plain http:// connections are blocked for this address.',
+    // From kiTavern itself: the URL is this phone's own Wi-Fi address.
+    'ERR_KT_OWN_ADDRESS_OFFLINE': 'This is the phone’s own Wi-Fi address, which only exists while ' +
+        'Wi-Fi is on. To use SillyTavern on this phone offline, set the URL to http://localhost:<port>.'
+};
+var name = (error.match(/ERR_[A-Z0-9_]+/) || [''])[0];
+var baseReason = reasons[name] ||
+    (/ERR_CERT_|ERR_SSL_/.test(name) ? 'A secure connection to the server couldn’t be made.' :
+     name ? 'The page couldn’t be loaded.' : '');
+// kiTavern's own explanations (ERR_KT_...) and certificate problems are more
+// useful than any guess (the server answered, so it isn't restarting).
+var ownExplanation = name.indexOf('ERR_KT_') === 0 || /^ERR_(CERT_|SSL_)/.test(name);
+try {
+    var u = new URL(url);
+    baseReason = baseReason.replace('<port>', u.port || (u.protocol === 'https:' ? '443' : '80'));
+} catch (e) { baseReason = baseReason.replace(':<port>', ''); }
+
+// Shown for a minute after leaving a working SillyTavern page (keep in step
+// with RECENTLY_RUNNING_MS in MainActivity.kt), then the normal reason.
+var RECENTLY_RUNNING_MS = 60000;
+var since = parseInt(params.get('since') || '0', 10) || 0;
+var RECENT_MSG = 'SillyTavern stopped responding — it may be restarting or shutting down.';
+// No answer at all (rather than a refusal) usually means a lost connection.
+var RECENT_NETWORK_MSG = 'SillyTavern stopped responding — the server may have lost its connection.';
+var NETWORK_ERRORS = /ERR_(CONNECTION_TIMED_OUT|TIMED_OUT|ADDRESS_UNREACHABLE|NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|NETWORK_CHANGED)$/;
+// A proxy in front of a hosted server (nginx, Cloudflare...) answers with one
+// of these while SillyTavern behind it is starting, stopping or cut off.
+var PROXY_CODES = [502, 503, 504, 520, 521, 522, 523, 524, 530];
+var PROXY_MSG = 'The server is up but SillyTavern isn’t ready yet.';
+function isProxyCode(s) { return PROXY_CODES.indexOf(s) !== -1; }
+var initialProxyMatch = /^HTTP (\d{3})$/.exec(error);
+var initialProxy = initialProxyMatch && isProxyCode(+initialProxyMatch[1]) ?
+    +initialProxyMatch[1] : 0;
+var proxyStatus = initialProxy;
+// This phone has no network at all; updated by the app while waiting.
+var initialOffline = name === 'ERR_INTERNET_DISCONNECTED';
+var offline = initialOffline;
+
+function render() {
+    var text = baseReason, code = error;
+    if (offline) {
+        text = reasons.ERR_INTERNET_DISCONNECTED;
+        code = initialOffline ? error : 'No network';
+    } else if (proxyStatus) {
+        text = PROXY_MSG;
+        code = 'HTTP ' + proxyStatus;
+    } else if (ownExplanation) {
+        text = baseReason;
+    } else if (initialOffline) {
+        // Back online, but the server still isn't answering. (Its being
+        // unreachable was our phone's fault, not a restart, so no "restarting".)
+        text = reasons.ERR_CONNECTION_FAILED;
+        code = '';
+    } else if (since && Date.now() - since < RECENTLY_RUNNING_MS) {
+        text = NETWORK_ERRORS.test(name) ? RECENT_NETWORK_MSG : RECENT_MSG;
+    } else if (initialProxy) {
+        // The proxy has stopped answering too: nothing is responding now.
+        text = reasons.ERR_CONNECTION_REFUSED;
+        code = '';
+    }
+    document.getElementById('reason').textContent = text;
+    document.getElementById('code').textContent = code;
+}
 document.getElementById('targetUrl').textContent = url || '';
+render();
+if (since) {
+    // Switch to the normal reason once "a moment ago" no longer applies.
+    setTimeout(render, Math.max(0, since + RECENTLY_RUNNING_MS - Date.now()) + 50);
+}
+// Called by the app with each change in the checker's result: an HTTP status
+// (or -1 when the server didn't answer at all), and whether the phone has a
+// network.
+window.__kiNoPageStatus = function (status, online) {
+    var proxy = isProxyCode(status) ? status : 0;
+    var nowOffline = online === false;
+    if (proxy === proxyStatus && nowOffline === offline &&
+        !(status === -1 && initialProxy)) return;
+    proxyStatus = proxy;
+    offline = nowOffline;
+    render();
+};
 </script>
 </body>
 </html>

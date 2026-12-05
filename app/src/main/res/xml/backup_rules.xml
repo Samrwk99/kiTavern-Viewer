@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older: saved logins never leave this phone (not in Google
+     backups). Everything else backs up as before. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="saved_logins.xml" />
+</full-backup-content>

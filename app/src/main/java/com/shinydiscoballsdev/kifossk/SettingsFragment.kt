@@ -18,6 +18,7 @@ import android.widget.EditText
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.SwitchCompat
 import androidx.fragment.app.Fragment
 
@@ -38,6 +39,18 @@ class SettingsFragment : Fragment() {
     private lateinit var textBatteryStatus: TextView
     private lateinit var btnBatteryExemption: Button
     private lateinit var btnBatterySettings: Button
+
+    private var savedLogins: SavedLoginsSection? = null
+    // Android's own "confirm your PIN" screen, for viewing saved passwords on
+    // older Android (newer Android uses its fingerprint/PIN prompt instead).
+    private var unlockResult: ((Boolean) -> Unit)? = null
+    private val unlockLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = unlockResult
+        unlockResult = null
+        callback?.invoke(result.resultCode == android.app.Activity.RESULT_OK)
+    }
 
     private var startX = 0f
     private var startY = 0f
@@ -163,6 +176,16 @@ class SettingsFragment : Fragment() {
             updateExternalBrowserPreference()
         }
         updateExternalBrowserPreference()
+
+        savedLogins = SavedLoginsSection(ctx, view) { intent, onResult ->
+            unlockResult = onResult
+            try {
+                unlockLauncher.launch(intent)
+            } catch (_: Exception) {
+                unlockResult = null
+                onResult(false)
+            }
+        }
 
         btnBatteryExemption.setOnClickListener { requestBatteryExemption(ctx) }
         btnBatterySettings.setOnClickListener { openAppBatterySettings(ctx) }
@@ -320,10 +343,19 @@ class SettingsFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         context?.let(::updateBatteryStatus)
+        savedLogins?.refresh() // a login may have been saved meanwhile
     }
 
     override fun onPause() {
         saveSettings()
+        // Leaving settings or the app: hide any shown password, lock again.
+        savedLogins?.onLeave()
         super.onPause()
+    }
+
+    override fun onDestroyView() {
+        savedLogins?.onLeave(force = true)
+        savedLogins = null
+        super.onDestroyView()
     }
 }

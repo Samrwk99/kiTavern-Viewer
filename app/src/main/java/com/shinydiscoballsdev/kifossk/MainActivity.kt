@@ -9,23 +9,30 @@ import android.content.pm.ApplicationInfo
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.ConnectivityManager
 import android.net.Uri
+import android.net.http.SslError
 import android.graphics.Point
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.Message
 import android.os.Handler
 import android.os.Looper
 import android.os.Environment
 import android.util.Log
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.WebResourceResponse
 import android.webkit.DownloadListener
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.HttpAuthHandler
 import android.webkit.WebViewRenderProcess
 import android.webkit.WebViewRenderProcessClient
 import android.webkit.URLUtil
@@ -48,7 +55,18 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.net.ConnectException
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.NoRouteToHostException
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
 
 @SuppressLint("SetJavaScriptEnabled")
 class MainActivity : AppCompatActivity() {
@@ -90,6 +108,47 @@ class MainActivity : AppCompatActivity() {
     private var noPageAssetPageFinished = false
     private var mainFrameLoading = false
     private var recoveryNavigationPending = false
+    // A switch to the "No Connection" page has been queued (avoids double loads).
+    private var noPageRedirectPending = false
+    // The last main-frame load error, so Android's own error page can be
+    // recognised without having to read its text (scripts may not run there).
+    private var lastMainFrameErrorUrl: String? = null
+    private var lastMainFrameErrorText: String? = null
+    private var lastMainFrameErrorAt = 0L
+    // When the current page finished loading, and whether a "is the server
+    // down?" check is already running (see checkServerAfterResourceFailure).
+    private var pageFinishedAt = 0L
+    // A page request answered with the blank stand-in because the server was
+    // down (see shouldInterceptRequest); its switch to nopage.html is running.
+    @Volatile private var interceptedNoPageUrl: String? = null
+    // The page most recently requested (not its files), so a certificate
+    // error can be told apart from one on a single file of the page.
+    @Volatile private var lastMainFrameRequestUrl: String? = null
+    // The page's last certificate error. Auto-reload pauses for a while if
+    // the same page fails its certificate again right after reloading.
+    private var lastCertErrorUrl: String? = null
+    private var lastCertErrorAt = 0L
+    private var certRecoveryPausedUntil = 0L
+    // Servers that ask for a username and password (see HttpLoginPrompt).
+    private val httpLogin by lazy {
+        HttpLoginPrompt(this, { ip -> isOnThisPhone(ip) || wasOwnAddress(ip) },
+            { lastMainFrameRequestUrl })
+    }
+    // A real, working SillyTavern page is on screen (checked after it loads),
+    // and when the app last left one because the server stopped answering.
+    // Lets the "No Connection" page say SillyTavern may be restarting.
+    private var workingPageShown = false
+    private var lastWorkingAt = 0L
+    // The checker's last result sent to the "No Connection" page (avoids repeats).
+    private var lastPingStatusShown = Int.MIN_VALUE
+    // Every address this phone has had (e.g. its own Wi-Fi IP), so a URL using
+    // one is known to be this phone even after Wi-Fi is turned off.
+    private val ownAddressesSeen: MutableSet<String> =
+        java.util.Collections.synchronizedSet(mutableSetOf())
+    // The page is hidden behind the "No Connection" colour while a failed load
+    // switches to nopage.html, so Android's error page is never seen.
+    private var errorCoverActive = false
+    private val serverCheckInFlight = AtomicBoolean(false)
     private var handingWebViewToRecreatedActivity = false
 
     // Screen-space IME obstruction; unlike adjustResize, the WebView retains its size.
@@ -133,6 +192,16 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_WEBVIEW = "kiTavern_webview_state"
         private const val STATE_LAST_URL = "kiTavern_last_url"
         private const val NO_PAGE_ASSET_URL = "file:///android_asset/nopage.html"
+        // "SillyTavern may be restarting or shutting down" is shown for this long
+        // after leaving a working page; then the normal reason (see nopage.html).
+        private const val RECENTLY_RUNNING_MS = 60_000L
+        // nopage.html's background colour (#1a1a2e).
+        private const val NO_PAGE_COLOUR = 0xFF1A1A2E.toInt()
+        // Shown for an instant, in nopage.html's colours, while switching to it.
+        private const val BLANK_NO_PAGE_HTML =
+            "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width\">" +
+            "<style>html,body{margin:0;height:100%;background:#1a1a2e}</style></head>" +
+            "<body></body></html>"
     }
 
     private val requestPermissionLauncher = registerForActivityResult(
@@ -165,7 +234,9 @@ class MainActivity : AppCompatActivity() {
         noPagePinger = NoPagePinger(
             targetUrlProvider = { currentNoPageRetryUrl() },
             shouldPing = { shouldPingNoPageTarget() },
-            onSuccessfulPing = { target -> recoverFromNoPageIfIdle(target) }
+            onSuccessfulPing = { target -> recoverFromNoPageIfIdle(target) },
+            onPingStatus = { status -> showPingStatusOnNoPage(status) },
+            isOnPhone = { target -> isOnPhoneTarget(target) }
         )
 
         setupWebView(savedInstanceState)
@@ -846,6 +917,10 @@ class MainActivity : AppCompatActivity() {
             noPageAssetPageFinished = !forceReload && !mainFrameLoading &&
                 isNoPageAssetUrl(retainedWebView.url)
             if (forceReload) webView.loadUrl(KioskPrefs.getUrl(this))
+            else {
+                val retained = webView
+                retained.postDelayed({ replaceAndroidErrorPage(retained) }, 500L)
+            }
             intent?.removeExtra(EXTRA_RELOAD)
             updateNoPagePinger()
             return
@@ -872,7 +947,12 @@ class MainActivity : AppCompatActivity() {
                 // resume/return-to-app paths never reload the current SillyTavern page.
                 webView.loadUrl(savedUrl ?: KioskPrefs.getUrl(this))
             }
-            else -> Log.d(TAG, "Restored WebView back/forward state at ${webView.url}")
+            else -> {
+                Log.d(TAG, "Restored WebView back/forward state at ${webView.url}")
+                // Saved history can bring back Android's own error page.
+                val restored = webView
+                restored.postDelayed({ replaceAndroidErrorPage(restored) }, 500L)
+            }
         }
 
         // Restoring history may not produce another onPageFinished() callback.
@@ -1047,6 +1127,51 @@ class MainActivity : AppCompatActivity() {
         }
 
         view.webViewClient = object : WebViewClient() {
+            /**
+             * Runs on a background thread, before a page is requested. If the
+             * server definitely refuses or cannot be reached, answer with a
+             * blank page in the "No Connection" colours and switch to
+             * nopage.html, so Android's own error page is never drawn (no
+             * flicker, and it can never get stuck on screen). A slow server
+             * is left to load normally.
+             */
+            override fun shouldInterceptRequest(
+                view: WebView?, request: WebResourceRequest?
+            ): WebResourceResponse? {
+                if (view == null || request == null || !request.isForMainFrame ||
+                    !request.method.equals("GET", ignoreCase = true)) return null
+                val url = request.url
+                lastMainFrameRequestUrl = url.toString()
+                val scheme = url.scheme?.lowercase()
+                if (scheme != "http" && scheme != "https") return null
+                val host = url.host ?: return null
+                // A server on this phone works offline and answers instantly; a
+                // hosted one needs the phone online and gets more time to answer.
+                val onPhone = isOnThisPhone(host)
+                val error = when {
+                    // The phone's own Wi-Fi address, but Wi-Fi is now off: it no
+                    // longer exists, so nothing can answer on it.
+                    !onPhone && wasOwnAddress(host) -> "net::ERR_KT_OWN_ADDRESS_OFFLINE"
+                    !onPhone && !phoneHasNetwork() -> "net::ERR_INTERNET_DISCONNECTED"
+                    // Through a proxy, a direct check says nothing: let Android load.
+                    !onPhone && systemProxyInUse() -> null
+                    else -> quickConnectFailure(host, effectivePort(url),
+                        timeoutMs = if (onPhone) 1_500 else 5_000,
+                        timeoutMeansDown = !onPhone)
+                } ?: return null
+                val failedUrl = url.toString()
+                interceptedNoPageUrl = failedUrl
+                Log.i(TAG, "Server unreachable ($error) for $failedUrl; showing No Connection page")
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) showNoPage(view, failedUrl, error, force = true)
+                }
+                return WebResourceResponse(
+                    "text/html", "utf-8", 200, "OK",
+                    mapOf("Cache-Control" to "no-store"),
+                    ByteArrayInputStream(BLANK_NO_PAGE_HTML.toByteArray(Charsets.UTF_8))
+                )
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val navigation = request ?: return false
                 val requestedUrl = navigation.url.toString()
@@ -1083,6 +1208,12 @@ class MainActivity : AppCompatActivity() {
                 mainFrameLoading = true
                 recoveryNavigationPending = false
                 noPageAssetPageFinished = false
+                if (isNoPageAssetUrl(url)) {
+                    noPageRedirectPending = false
+                    interceptedNoPageUrl = null
+                    workingPageShown = false
+                    lastPingStatusShown = Int.MIN_VALUE
+                }
                 updateNoPagePinger()
             }
 
@@ -1099,7 +1230,28 @@ class MainActivity : AppCompatActivity() {
                 mainFrameLoading = false
                 recoveryNavigationPending = false
                 noPageAssetPageFinished = isNoPageAssetUrl(url ?: view?.url)
+                if (UrlValidator.isValid(view?.url)) pageFinishedAt = SystemClock.uptimeMillis()
                 updateNoPagePinger()
+                if (view != null) {
+                    // A page that just failed to load has finished as Android's
+                    // own error page: replace it, even if a redirect was tried.
+                    if (!replaceRecentErrorPage(view)) replaceAndroidErrorPage(view)
+                    noteWorkingPage(view)
+                    if (isNoPageAssetUrl(view.url)) uncoverWhenDrawn(view)
+                    httpLogin.onPageFinished(view.url)
+                }
+            }
+
+            // The server asks for a username and password before showing
+            // anything: log in with a saved login, or ask (see HttpLoginPrompt).
+            override fun onReceivedHttpAuthRequest(
+                view: WebView?, handler: HttpAuthHandler?, host: String?, realm: String?
+            ) {
+                if (view == null || handler == null || host.isNullOrBlank()) {
+                    handler?.cancel()
+                    return
+                }
+                httpLogin.onAuthRequest(view, handler, host)
             }
 
             override fun onReceivedError(
@@ -1108,12 +1260,93 @@ class MainActivity : AppCompatActivity() {
                 error: WebResourceError?
             ) {
                 super.onReceivedError(view, request, error)
-                // Subresource failures must not replace the entire page with nopage.html.
-                if (request?.isForMainFrame != true) return
+                // A single failed file must not replace the page with nopage.html,
+                // but if the server itself went down while the page was loading,
+                // the page is broken: confirm that, then show nopage.html.
+                if (request?.isForMainFrame != true) {
+                    if (view != null && request != null) {
+                        checkServerAfterResourceFailure(view, request.url,
+                            error?.description?.toString())
+                    }
+                    return
+                }
 
                 val failedUrl = request.url.toString()
-                val encodedUrl = URLEncoder.encode(failedUrl, Charsets.UTF_8.name())
-                view?.loadUrl("$NO_PAGE_ASSET_URL?url=$encodedUrl")
+                val errorText = error?.description?.toString()
+                // Already switching to the "No Connection" page for a certificate
+                // error on this page: keep that (more useful) message.
+                val certUrl = lastCertErrorUrl
+                if (certUrl != null && sameUrl(certUrl, failedUrl) &&
+                    SystemClock.uptimeMillis() - lastCertErrorAt < 3_000L) return
+                lastMainFrameErrorUrl = failedUrl
+                lastMainFrameErrorText = errorText
+                lastMainFrameErrorAt = SystemClock.uptimeMillis()
+                if (view != null) {
+                    coverErrorPage(view)
+                    showNoPage(view, failedUrl, errorText)
+                    // Safety net: if Android's error page still won the race,
+                    // replace it shortly after.
+                    view.postDelayed({ replaceRecentErrorPage(view) }, 800L)
+                }
+            }
+
+            // Hosted servers: while SillyTavern is starting, stopping or cut off
+            // behind a proxy (Cloudflare, nginx...), the proxy answers with its
+            // own error page (502/503/504, Cloudflare 520-524 and 530). Show the "No Connection" page instead, which
+            // explains it and loads SillyTavern once it answers properly.
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (view == null || request?.isForMainFrame != true) return
+                val status = errorResponse?.statusCode ?: return
+                if (status == 401) httpLogin.onPageUnauthorized()
+                if (isProxyNotReady(status)) {
+                    coverErrorPage(view)
+                    showNoPage(view, request.url.toString(), "HTTP $status")
+                }
+            }
+
+            /**
+             * The server's security certificate isn't trusted (self-signed,
+             * expired, wrong address...). The connection is always refused, as
+             * Android does by default; never bypassed. If it was the page
+             * itself, show the "No Connection" page saying why. It reloads by
+             * itself once the certificate is valid.
+             */
+            override fun onReceivedSslError(
+                view: WebView?, handler: SslErrorHandler?, error: SslError?
+            ) {
+                handler?.cancel()
+                if (view == null || error == null) return
+                val failedUrl = error.url ?: return
+                val isPage = lastMainFrameRequestUrl?.let { sameUrl(it, failedUrl) } == true ||
+                    view.url?.let { sameUrl(it, failedUrl) } == true
+                if (!isPage) return // one file of the page: just blocked, as before
+                val code = when (error.primaryError) {
+                    SslError.SSL_UNTRUSTED -> "net::ERR_CERT_AUTHORITY_INVALID"
+                    SslError.SSL_IDMISMATCH -> "net::ERR_CERT_COMMON_NAME_INVALID"
+                    SslError.SSL_EXPIRED, SslError.SSL_NOTYETVALID,
+                    SslError.SSL_DATE_INVALID -> "net::ERR_CERT_DATE_INVALID"
+                    else -> "net::ERR_CERT_INVALID"
+                }
+                val now = SystemClock.uptimeMillis()
+                // Failed again straight after reloading: the app's check and the
+                // page disagree about this certificate, so don't keep reloading.
+                val previous = lastCertErrorUrl
+                if (previous != null && sameUrl(previous, failedUrl) &&
+                    now - lastCertErrorAt < 10_000L) {
+                    certRecoveryPausedUntil = now + 30_000L
+                }
+                lastCertErrorUrl = failedUrl
+                lastCertErrorAt = now
+                lastMainFrameErrorUrl = failedUrl
+                lastMainFrameErrorText = code
+                lastMainFrameErrorAt = now
+                Log.i(TAG, "Certificate error ($code) for $failedUrl; showing No Connection page")
+                showNoPage(view, failedUrl, code, force = true)
             }
 
             override fun onRenderProcessGone(
@@ -1914,6 +2147,315 @@ class MainActivity : AppCompatActivity() {
         else -> ""
     }
 
+    /**
+     * Shows kt-viewer's own "No Connection" page instead of Android's built-in
+     * error page. Posted, not run inside the error callback: WebView commits its
+     * own error page after onReceivedError returns, and a load started inside
+     * the callback could lose to it. error: e.g. "net::ERR_CONNECTION_REFUSED".
+     */
+    // force: Android's error page is known to be showing, so go ahead even if
+    // an earlier redirect is still marked as pending (it evidently lost).
+    private fun showNoPage(view: WebView, failedUrl: String, error: String?,
+                           force: Boolean = false) {
+        if ((noPageRedirectPending && !force) || isNoPageAssetUrl(failedUrl)) return
+        noPageRedirectPending = true
+        if (force) coverErrorPage(view)
+        // Leaving a working SillyTavern page: it was running until just now.
+        val now = System.currentTimeMillis()
+        if (workingPageShown) lastWorkingAt = now
+        val recentlyRunning = lastWorkingAt > 0 && now - lastWorkingAt < RECENTLY_RUNNING_MS
+        val target = buildString {
+            append(NO_PAGE_ASSET_URL)
+            append("?url=").append(URLEncoder.encode(failedUrl, Charsets.UTF_8.name()))
+            if (!error.isNullOrBlank()) {
+                append("&error=").append(URLEncoder.encode(error, Charsets.UTF_8.name()))
+            }
+            if (recentlyRunning) append("&since=").append(lastWorkingAt)
+        }
+        view.post {
+            try {
+                if (!isNoPageAssetUrl(view.url)) view.loadUrl(target)
+            } finally {
+                // Cleared again by onPageStarted for the page; this is only a fallback.
+                view.postDelayed({ noPageRedirectPending = false }, 2_000L)
+            }
+        }
+    }
+
+    /**
+     * Backstop: if Android's own error page is showing anyway (it lost a race,
+     * or came back from saved history), swap it for the "No Connection" page.
+     * Android's error page is tiny and states a net::ERR_ code; SillyTavern's
+     * pages are far larger, so they can never match.
+     */
+    private fun replaceAndroidErrorPage(view: WebView) {
+        val shownUrl = view.url
+        if (shownUrl.isNullOrBlank() || isNoPageAssetUrl(shownUrl) ||
+            !(shownUrl.startsWith("http://", true) || shownUrl.startsWith("https://", true))) return
+        view.evaluateJavascript(
+            """
+            (function () {
+                try {
+                    var b = document.body;
+                    if (!b || document.getElementsByTagName('*').length > 40) return '';
+                    var m = (b.innerText || '').match(/net::ERR_[A-Z0-9_]+/);
+                    return m ? m[0] : '';
+                } catch (e) { return ''; }
+            })();
+            """.trimIndent()
+        ) { result ->
+            val code = result?.trim()?.removeSurrounding("\"").orEmpty()
+            if (code.startsWith("net::ERR_") && view.url == shownUrl) {
+                Log.i(TAG, "Android error page detected ($code); showing No Connection page")
+                showNoPage(view, shownUrl, code, force = true)
+            }
+        }
+    }
+
+    /**
+     * If the page now showing is one that failed to load in the last few
+     * seconds, check whether it is Android's own error page and, if so, show
+     * ours instead. Returns true when it started that check.
+     * A real page (SillyTavern, its login page) runs scripts and has many
+     * elements; Android's error page blocks scripts or has only a handful.
+     * So the same address loading successfully later is never replaced.
+     */
+    private fun replaceRecentErrorPage(view: WebView): Boolean {
+        val failedUrl = lastMainFrameErrorUrl ?: return false
+        val shownUrl = view.url
+        if (shownUrl.isNullOrBlank() || isNoPageAssetUrl(shownUrl)) return false
+        if (shownUrl == interceptedNoPageUrl) return true // blank stand-in: already switching
+        if (SystemClock.uptimeMillis() - lastMainFrameErrorAt > 15_000L) return false
+        if (!sameUrl(shownUrl, failedUrl)) return false
+        // Only judge a page that has finished loading, never one mid-load
+        // (e.g. SillyTavern coming back while it is still starting to appear).
+        if (mainFrameLoading || recoveryNavigationPending || view.progress < 100) return false
+        view.evaluateJavascript(
+            "(function(){try{return document.getElementsByTagName('*').length;}" +
+                "catch(e){return 0;}})();"
+        ) { result ->
+            val elements = result?.trim()?.toIntOrNull() // null: scripts didn't run
+            if ((elements == null || elements <= 40) && view.url == shownUrl &&
+                !isNoPageAssetUrl(view.url) && !mainFrameLoading && view.progress >= 100) {
+                Log.i(TAG, "Android error page still showing for $failedUrl; showing No Connection page")
+                showNoPage(view, failedUrl, lastMainFrameErrorText, force = true)
+            }
+        }
+        return true
+    }
+
+    /**
+     * A file of the current page failed while the page was loading or had
+     * just loaded (its scripts, styles or start-up requests). If it came
+     * from the page's own server, check whether that server is actually
+     * down; only then switch to the "No Connection" page. Any answer from
+     * the server, even an error, means it is up, so a missing file never
+     * throws you off a working page. Pages that loaded long ago are left alone.
+     */
+    private fun checkServerAfterResourceFailure(view: WebView, resource: Uri, error: String?) {
+        val pageUrl = view.url ?: return
+        if (!UrlValidator.isValid(pageUrl) || isNoPageAssetUrl(pageUrl)) return
+        val loading = mainFrameLoading || view.progress < 100 ||
+            SystemClock.uptimeMillis() - pageFinishedAt < 15_000L
+        if (!loading) return
+        val page = try { Uri.parse(pageUrl) } catch (_: Exception) { return }
+        if (!resource.scheme.equals(page.scheme, ignoreCase = true) ||
+            !resource.host.equals(page.host, ignoreCase = true) ||
+            effectivePort(resource) != effectivePort(page)) return
+        if (!serverCheckInFlight.compareAndSet(false, true)) return
+        val probe = "${page.scheme}://${page.encodedAuthority}/"
+        Thread({
+            val serverDown = try {
+                val connection = URL(probe).openConnection() as HttpURLConnection
+                try {
+                    connection.requestMethod = "HEAD"
+                    connection.connectTimeout = 1_500
+                    connection.readTimeout = 1_500
+                    connection.useCaches = false
+                    connection.responseCode
+                    false
+                } finally {
+                    connection.disconnect()
+                }
+            } catch (_: Exception) {
+                true
+            }
+            runOnUiThread {
+                serverCheckInFlight.set(false)
+                if (serverDown && !isFinishing && !isDestroyed &&
+                    view.url == pageUrl && !isNoPageAssetUrl(view.url)) {
+                    Log.i(TAG, "Server went down while $pageUrl was loading; showing No Connection page")
+                    showNoPage(view, pageUrl, error ?: "net::ERR_CONNECTION_REFUSED", force = true)
+                }
+            }
+        }, "kiTavern-server-check").apply { isDaemon = true }.start()
+    }
+
+    private fun effectivePort(uri: Uri): Int = when {
+        uri.port != -1 -> uri.port
+        uri.scheme.equals("https", ignoreCase = true) -> 443
+        else -> 80
+    }
+
+    /**
+     * A quick TCP connection attempt to the server (background thread only).
+     * Returns the Chromium-style error for a definite failure, or null when the
+     * server accepted. No answer within timeoutMs counts as down only when
+     * timeoutMeansDown (a hosted server); otherwise the normal load decides.
+     */
+    private fun quickConnectFailure(host: String, port: Int, timeoutMs: Int,
+                                    timeoutMeansDown: Boolean): String? = try {
+        Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
+        null
+    } catch (_: SocketTimeoutException) {
+        if (timeoutMeansDown) "net::ERR_CONNECTION_TIMED_OUT" else null
+    } catch (_: UnknownHostException) {
+        "net::ERR_NAME_NOT_RESOLVED"
+    } catch (_: NoRouteToHostException) {
+        "net::ERR_ADDRESS_UNREACHABLE"
+    } catch (e: ConnectException) {
+        // "Network is unreachable" (ENETUNREACH) vs a refused connection.
+        if (e.message?.contains("unreachable", ignoreCase = true) == true)
+            "net::ERR_ADDRESS_UNREACHABLE" else "net::ERR_CONNECTION_REFUSED"
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * After a page loads, confirm it is a real SillyTavern page (scripts run,
+     * many elements) rather than an error page or the blank stand-in.
+     */
+    private fun noteWorkingPage(view: WebView) {
+        val shownUrl = view.url
+        if (!UrlValidator.isValid(shownUrl) || shownUrl == interceptedNoPageUrl) return
+        view.evaluateJavascript(
+            "(function(){try{return document.getElementsByTagName('*').length;}" +
+                "catch(e){return 0;}})();"
+        ) { result ->
+            val elements = result?.trim()?.toIntOrNull() ?: 0
+            if (elements > 40 && view.url == shownUrl) workingPageShown = true
+        }
+    }
+
+    /**
+     * Passes the checker's result to the "No Connection" page, when it changes:
+     * the server's answer, and whether this phone has a network at all (always
+     * "yes" for a server on the phone itself, which works offline).
+     */
+    private fun showPingStatusOnNoPage(status: Int) {
+        if (!::webView.isInitialized || !isNoPageAssetUrl(webView.url)) return
+        val host = try { Uri.parse(currentNoPageRetryUrl()).host } catch (_: Exception) { null }
+        val online = (host != null && (isOnThisPhone(host) || wasOwnAddress(host))) ||
+            phoneHasNetwork()
+        val key = if (online) status else -status - 1000 // one number per (status, online)
+        if (key == lastPingStatusShown) return
+        lastPingStatusShown = key
+        webView.evaluateJavascript(
+            "window.__kiNoPageStatus && window.__kiNoPageStatus($status,$online);", null
+        )
+    }
+
+    /** Hides the page area (in nopage.html's colour) until nopage.html is drawn. */
+    private fun coverErrorPage(view: WebView) {
+        if (errorCoverActive || isNoPageAssetUrl(view.url)) return
+        errorCoverActive = true
+        (view.parent as? View)?.setBackgroundColor(NO_PAGE_COLOUR)
+        view.alpha = 0f
+        // Never leave the page hidden if the switch somehow doesn't happen.
+        view.postDelayed({ uncoverErrorPage(view) }, 3_000L)
+    }
+
+    private fun uncoverErrorPage(view: WebView) {
+        if (!errorCoverActive) return
+        errorCoverActive = false
+        view.alpha = 1f
+    }
+
+    // Reveal only once nopage.html's first frame is ready to be shown.
+    private fun uncoverWhenDrawn(view: WebView) {
+        if (!errorCoverActive) return
+        try {
+            view.postVisualStateCallback(SystemClock.uptimeMillis(),
+                object : WebView.VisualStateCallback() {
+                    override fun onComplete(requestId: Long) { uncoverErrorPage(view) }
+                })
+        } catch (_: Exception) {
+            uncoverErrorPage(view)
+        }
+    }
+
+    /**
+     * On this phone: localhost / 127.x.x.x / ::1 / 0.0.0.0, or one of the
+     * phone's own current addresses (such as its Wi-Fi IP). Only IP addresses
+     * are compared, so no name lookups happen here.
+     */
+    private fun isOnThisPhone(host: String): Boolean {
+        if (isLoopbackHost(host)) return true
+        val h = host.trim('[', ']').lowercase()
+        if (!looksLikeIpAddress(h)) return false
+        val own = currentOwnAddresses()
+        ownAddressesSeen.addAll(own)
+        return h in own
+    }
+
+    // An address this phone used to have but no longer does (Wi-Fi now off).
+    private fun wasOwnAddress(host: String): Boolean {
+        val h = host.trim('[', ']').lowercase()
+        return looksLikeIpAddress(h) && h in ownAddressesSeen && h !in currentOwnAddresses()
+    }
+
+    private fun looksLikeIpAddress(h: String): Boolean =
+        h.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) || (h.contains(':') && !h.contains('.'))
+
+    // Re-read at most every 2 seconds (the checker asks several times a second).
+    @Volatile private var ownAddressCache: Pair<Long, Set<String>>? = null
+
+    private fun currentOwnAddresses(): Set<String> {
+        val now = SystemClock.uptimeMillis()
+        ownAddressCache?.let { (at, set) -> if (now - at < 2_000L) return set }
+        val fresh = try {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .flatMap { it.inetAddresses.toList() }
+                .mapNotNull { it.hostAddress?.substringBefore('%')?.lowercase() }
+                .toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+        ownAddressCache = now to fresh
+        return fresh
+    }
+
+    // A proxy set for the phone (manual proxy or PAC file) carries the app's
+    // traffic; the direct connection check would bypass it, so it's skipped.
+    private fun systemProxyInUse(): Boolean {
+        if (!System.getProperty("http.proxyHost").isNullOrBlank()) return true
+        val proxy = try {
+            getSystemService(ConnectivityManager::class.java)?.defaultProxy
+        } catch (_: Exception) { null } ?: return false
+        return !proxy.host.isNullOrBlank() || proxy.pacFileUrl?.let { it != Uri.EMPTY } == true
+    }
+
+    // A proxy's "SillyTavern behind me isn't answering" codes.
+    private fun isProxyNotReady(status: Int): Boolean =
+        status in 502..504 || status in 520..524 || status == 530
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val h = host.trim('[', ']').lowercase()
+        return h == "localhost" || h.startsWith("127.") || h == "::1" || h == "0.0.0.0"
+    }
+
+    // False only when the phone has no network at all (aeroplane mode, no Wi-Fi
+    // and no mobile data). Wi-Fi without internet still counts: a server on
+    // the same Wi-Fi works then.
+    private fun phoneHasNetwork(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        return try { cm.activeNetwork != null } catch (_: Exception) { true }
+    }
+
+    // Treat "http://host:8000" and "http://host:8000/" as the same page.
+    private fun sameUrl(a: String, b: String): Boolean =
+        a.trimEnd('/').equals(b.trimEnd('/'), ignoreCase = true)
+
     private fun isNoPageAssetUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
         return try {
@@ -1958,7 +2500,15 @@ class MainActivity : AppCompatActivity() {
             ::webView.isInitialized &&
             webView.isAttachedToWindow &&
             webView.progress >= 100 &&
-            isNoPageAssetUrl(webView.url)
+            isNoPageAssetUrl(webView.url) &&
+            SystemClock.uptimeMillis() >= certRecoveryPausedUntil
+    }
+
+    // The checker's target is SillyTavern on this phone (fast checks), rather
+    // than a hosted server (slower checks that allow for mobile data).
+    private fun isOnPhoneTarget(target: String): Boolean {
+        val host = try { Uri.parse(target).host } catch (_: Exception) { null } ?: return false
+        return isOnThisPhone(host) || wasOwnAddress(host)
     }
 
     /** Runs on the UI thread, after an HTTP 2xx/3xx ping finishes. */
@@ -2141,6 +2691,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        httpLogin.dismissAll()
         findOnPageBar?.dismiss()
         findOnPageBar = null
         if (::webView.isInitialized) {
