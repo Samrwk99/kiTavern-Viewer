@@ -1943,14 +1943,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Check the server whenever kt-viewer is on screen, the settings pane is
+     * closed, and the page actually showing is the fully loaded "No
+     * Connection" page. Decided from what is on screen now, not from the
+     * order page-load events arrived in (that order used to stop the checks).
+     */
     private fun shouldPingNoPageTarget(): Boolean {
         return activityResumed &&
-            activityHasWindowFocus &&
             settingsFragment == null &&
             !isFinishing &&
             !isDestroyed &&
-            noPageAssetPageFinished &&
-            !mainFrameLoading &&
             !recoveryNavigationPending &&
             ::webView.isInitialized &&
             webView.isAttachedToWindow &&
@@ -1966,7 +1969,7 @@ class MainActivity : AppCompatActivity() {
 
         recoveryNavigationPending = true // close the race before issuing loadUrl()
         noPageAssetPageFinished = false
-        updateNoPagePinger() // cancels the ticker and invalidates queued callbacks
+        updateNoPagePinger() // recoveryNavigationPending now blocks further pings
         try {
             Log.i(TAG, "Fallback page online again; retrying original website URL")
             webView.loadUrl(successfulTarget) // never reload the local nopage.html asset
@@ -1979,9 +1982,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // The checker runs whenever kt-viewer is on screen and only contacts the
+    // server while shouldPingNoPageTarget() is true; leaving the app stops it.
     private fun updateNoPagePinger() {
         if (!::noPagePinger.isInitialized) return
-        if (shouldPingNoPageTarget()) noPagePinger.start() else noPagePinger.stop()
+        if (activityResumed && !isFinishing && !isDestroyed) noPagePinger.start()
+        else noPagePinger.stop()
     }
 
     private fun bindSettingsCallbacks(fragment: SettingsFragment) {
@@ -1989,6 +1995,10 @@ class MainActivity : AppCompatActivity() {
         fragment.onReload = {
             if (::webView.isInitialized) {
                 // The user's Reload button is an explicit navigation request.
+                // Drop every saved copy of the site's files first, so updated
+                // extensions and scripts always come fresh from the server.
+                // Chats, settings and logins are stored separately (not touched).
+                webView.clearCache(true)
                 webView.loadUrl(KioskPrefs.getUrl(this))
             }
         }

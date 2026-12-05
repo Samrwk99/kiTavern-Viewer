@@ -10,9 +10,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Makes a lightweight HTTP HEAD request to the configured target about once a
- * second, but only while MainActivity says that nopage.html is the visible page
- * and the Activity is resumed and focused. Network I/O never runs on the UI thread.
+ * While running (kt-viewer on screen), checks a few times a second whether
+ * MainActivity says the "No Connection" page is showing; only then makes a
+ * lightweight HTTP HEAD request to the target. It never stops itself, so it
+ * cannot get stuck off. Network I/O never runs on the UI thread.
  */
 class NoPagePinger(
     private val targetUrlProvider: () -> String,
@@ -22,7 +23,9 @@ class NoPagePinger(
 
     companion object {
         private const val TAG = "NoPagePinger"
-        private const val INTERVAL_MS = 1_000L
+        // Only runs while the user is looking at kt-viewer, and a down server
+        // refuses instantly, so frequent attempts cost almost nothing.
+        private const val INTERVAL_MS = 300L
         private const val CONNECT_TIMEOUT_MS = 700
         private const val READ_TIMEOUT_MS = 700
     }
@@ -40,13 +43,11 @@ class NoPagePinger(
     private val ticker = object : Runnable {
         override fun run() {
             if (!running) return
-            if (!shouldPing()) {
-                stop()
-                return
-            }
-
             val runId = generation.get()
-            if (inFlight.compareAndSet(false, true)) {
+            // Not on the "No Connection" page (or settings open): just look again
+            // next tick. Never stop here, so a missed page event can't leave the
+            // checker off.
+            if (shouldPing() && inFlight.compareAndSet(false, true)) {
                 val target = targetUrlProvider()
                 try {
                     executor.execute {
@@ -69,7 +70,7 @@ class NoPagePinger(
     }
 
     fun start() {
-        if (running || !shouldPing()) return
+        if (running) return
         generation.incrementAndGet()
         running = true
         mainHandler.removeCallbacks(ticker)
