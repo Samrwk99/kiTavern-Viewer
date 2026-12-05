@@ -1,9 +1,6 @@
 package com.shinydiscoballsdev.kifossk
 
 import android.app.KeyguardManager
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
@@ -11,15 +8,17 @@ import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.CancellationSignal
-import android.os.PersistableBundle
-import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
+import android.view.ActionMode
 import android.view.Gravity
+import android.view.Menu
+import android.view.MenuItem
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -28,8 +27,8 @@ import androidx.appcompat.app.AlertDialog
 
 /**
  * The "Saved Logins" part of settings, like a browser's password list:
- * saved logins (tap to view, after unlocking with the phone's PIN, pattern
- * or fingerprint), add, edit (also after unlocking) and delete; the sites
+ * saved logins (tap to open and change; the password shows only after
+ * unlocking with the phone's PIN, pattern or fingerprint), add and delete; the sites
  * chosen never to save ("excluded sites"); and clearing everything.
  *
  * launchUnlock: starts Android's own "confirm your PIN" screen (older
@@ -44,9 +43,6 @@ class SavedLoginsSection(
     private val excludedList: LinearLayout = root.findViewById(R.id.excludedSitesList)
     private val openDialogs = mutableListOf<AlertDialog>()
 
-    // Unlocked recently: viewing, then editing, doesn't ask twice (browsers
-    // allow about a minute). Forgotten as soon as settings or the app is left.
-    private var unlockedUntil = 0L
     private var unlockInProgress = false
 
     init {
@@ -60,7 +56,6 @@ class SavedLoginsSection(
         // The unlock screen itself covers settings: that isn't leaving.
         if (unlockInProgress && !force) return
         unlockInProgress = false
-        unlockedUntil = 0L
         openDialogs.toList().forEach { it.dismiss() }
         openDialogs.clear()
     }
@@ -73,7 +68,7 @@ class SavedLoginsSection(
             loginList.addView(row(
                 title = login.username.ifEmpty { "(no username)" },
                 subtitle = login.siteUrl,
-                onTap = { unlock { showDetails(login.id) } },
+                onTap = { showEditor(login.id) },
                 onDelete = { confirmDelete(login) }
             ))
         }
@@ -94,60 +89,17 @@ class SavedLoginsSection(
         }
     }
 
-    // ---- Viewing ------------------------------------------------------------
-
-    private fun showDetails(id: String) {
-        val login = SavedLogins.logins(context).firstOrNull { it.id == id } ?: return refresh()
-        val content = column()
-        content.addView(label("Site"))
-        content.addView(value(login.siteUrl))
-        content.addView(label("Username"))
-        content.addView(value(login.username.ifEmpty { "(no username)" }))
-        content.addView(label("Password"))
-        content.addView(value(login.password.ifEmpty { "(no password)" }).apply {
-            typeface = Typeface.MONOSPACE
-            setTextIsSelectable(true)
-        })
-
-        val dialog = AlertDialog.Builder(context)
-            .setTitle("Saved login")
-            .setView(ScrollView(context).apply { addView(content) })
-            .setPositiveButton("Edit", null)
-            .setNeutralButton("Copy password", null)
-            .setNegativeButton("Close", null)
-            .create()
-        track(dialog)
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                copyPassword(login.password)
-            }
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                dialog.dismiss()
-                unlock { showEditor(login.id) }
-            }
-        }
-        dialog.show()
-    }
-
-    private fun copyPassword(password: String) {
-        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
-        val clip = ClipData.newPlainText("Password", password)
-        // Android 13+: mark it as a password so the clipboard preview hides it.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            clip.description.extras = PersistableBundle().apply {
-                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-            }
-        }
-        clipboard.setPrimaryClip(clip)
-        // Android 13+ shows its own "Copied" message.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            Toast.makeText(context, "Password copied", Toast.LENGTH_SHORT).show()
-        }
-    }
-
     // ---- Adding and editing -------------------------------------------------
 
-    /** id null: add a new login (no unlock needed); otherwise edit that one. */
+    /**
+     * The login editor, like Samsung Internet's: id null adds a new login,
+     * otherwise opens that saved login ("Saved login"). Opening and saving
+     * need no unlock. The password is hidden behind dots, and while hidden it
+     * can be typed over, deleted or pasted into, but not copied, cut, shared
+     * or selected. The eye button shows it: for a saved login, only after
+     * unlocking once with the phone's PIN, pattern or fingerprint; after that
+     * it toggles freely until this window is closed.
+     */
     private fun showEditor(id: String?) {
         val existing = id?.let { wanted -> SavedLogins.logins(context).firstOrNull { it.id == wanted } }
         if (id != null && existing == null) return refresh()
@@ -155,24 +107,86 @@ class SavedLoginsSection(
         val content = column()
         val siteField = field("Site, e.g. http://localhost:8000", InputType.TYPE_TEXT_VARIATION_URI)
         val userField = field("Username", 0)
-        val passField = field("Password", InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        val passField = field("Password", 0)
         if (existing != null) {
             siteField.setText(existing.siteUrl)
             userField.setText(existing.username)
             passField.setText(existing.password)
-        } else {
-            // A new login: hide what's typed, as a browser does.
-            passField.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
+
+        // Password hidden (dots) until the eye is pressed.
+        var shown = false
+        // Unlocked once in this window: the eye then toggles without asking.
+        // A new login holds nothing saved yet, so it never needs unlocking.
+        var unlockedHere = existing == null
+        val eye = ImageButton(context).apply {
+            setBackgroundResource(selectableBackground())
+            contentDescription = "Show password"
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        fun applyShown() {
+            val selStart = passField.selectionStart
+            val selEnd = passField.selectionEnd
+            passField.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                if (shown) InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                else InputType.TYPE_TEXT_VARIATION_PASSWORD
+            passField.typeface = Typeface.DEFAULT // inputType changes reset it to monospace
+            if (selStart >= 0 && selEnd >= 0) {
+                val length = passField.text?.length ?: 0
+                passField.setSelection(selStart.coerceAtMost(length), selEnd.coerceAtMost(length))
+            }
+            eye.setImageResource(if (shown) R.drawable.ic_eye_off else R.drawable.ic_eye)
+            eye.contentDescription = if (shown) "Hide password" else "Show password"
+        }
+        // While hidden, the text menu offers only Paste: no copy, cut, share,
+        // select all or anything else that could reveal the password.
+        val pasteOnly = object : ActionMode.Callback {
+            private fun trim(menu: Menu) {
+                if (shown) return
+                for (i in menu.size() - 1 downTo 0) {
+                    val itemId = menu.getItem(i).itemId
+                    if (itemId != android.R.id.paste && itemId != android.R.id.pasteAsPlainText) {
+                        menu.removeItem(itemId)
+                    }
+                }
+            }
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean { trim(menu); return true }
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean { trim(menu); return true }
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean = false
+            override fun onDestroyActionMode(mode: ActionMode) = Unit
+        }
+        passField.customSelectionActionModeCallback = pasteOnly
+        passField.customInsertionActionModeCallback = pasteOnly
+        eye.setOnClickListener {
+            if (shown || unlockedHere) {
+                shown = !shown
+                applyShown()
+            } else {
+                unlock {
+                    unlockedHere = true
+                    shown = true
+                    applyShown()
+                }
+            }
+        }
+        applyShown()
+
+        val passRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(passField, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(eye, LinearLayout.LayoutParams(dp(48), dp(48)))
+        }
+
         content.addView(label("Site"))
         content.addView(siteField)
         content.addView(label("Username"))
         content.addView(userField)
         content.addView(label("Password"))
-        content.addView(passField)
+        content.addView(passRow)
 
         val dialog = AlertDialog.Builder(context)
-            .setTitle(if (existing == null) "Add login" else "Edit login")
+            .setTitle(if (existing == null) "Add login" else "Saved login")
             .setView(ScrollView(context).apply { addView(content) })
             .setPositiveButton("Save", null)
             .setNegativeButton("Cancel", null)
@@ -250,10 +264,7 @@ class SavedLoginsSection(
     // ---- Unlocking (as browsers do before showing a password) ----------------
 
     private fun unlock(onUnlocked: () -> Unit) {
-        if (SystemClock.uptimeMillis() < unlockedUntil) {
-            onUnlocked()
-            return
-        }
+        if (unlockInProgress) return
         val keyguard = context.getSystemService(KeyguardManager::class.java)
         if (keyguard == null || !keyguard.isDeviceSecure) {
             askForScreenLock()
@@ -261,17 +272,14 @@ class SavedLoginsSection(
         }
         val done: (Boolean) -> Unit = { ok ->
             unlockInProgress = false
-            if (ok) {
-                unlockedUntil = SystemClock.uptimeMillis() + 60_000L
-                onUnlocked()
-            }
+            if (ok) onUnlocked()
         }
         unlockInProgress = true
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val builder = BiometricPrompt.Builder(context)
                     .setTitle("Unlock to continue")
-                    .setDescription("Confirm it’s you to see or change saved passwords.")
+                    .setDescription("Confirm it’s you to see the saved password.")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     builder.setAllowedAuthenticators(
                         BiometricManager.Authenticators.BIOMETRIC_WEAK or
@@ -294,7 +302,7 @@ class SavedLoginsSection(
             } else {
                 @Suppress("DEPRECATION")
                 val intent = keyguard.createConfirmDeviceCredentialIntent(
-                    "Unlock to continue", "Confirm it’s you to see or change saved passwords."
+                    "Unlock to continue", "Confirm it’s you to see the saved password."
                 )
                 if (intent == null) {
                     unlockInProgress = false
@@ -313,7 +321,7 @@ class SavedLoginsSection(
     private fun askForScreenLock() {
         track(AlertDialog.Builder(context)
             .setTitle("Set a screen lock")
-            .setMessage("To see or change saved passwords, first set a PIN, pattern, " +
+            .setMessage("To see saved passwords, first set a PIN, pattern, " +
                 "password or fingerprint for this phone.")
             .setPositiveButton("Set up") { _, _ ->
                 try {
@@ -388,11 +396,6 @@ class SavedLoginsSection(
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         setTextColor(secondaryTextColour())
         setPadding(0, dp(10), 0, 0)
-    }
-
-    private fun value(text: String) = TextView(context).apply {
-        this.text = text
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
     }
 
     private fun field(hint: String, variation: Int) = EditText(context).apply {

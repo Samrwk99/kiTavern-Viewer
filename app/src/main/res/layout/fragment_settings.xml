@@ -238,7 +238,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="For servers that ask for a username and password. Tap a login to see or change it."
+            android:text="For servers that ask for a username and password. Tap a login to open it."
             android:textSize="12sp"
             android:textColor="?android:attr/textColorHint"
             android:layout_marginBottom="8dp"/>
