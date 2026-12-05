@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 and newer: saved logins never leave this phone, neither in
+     Google backups nor when copying to a new phone. Everything else is
+     backed up and copied as before. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="saved_logins.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="saved_logins.xml" />
+    </device-transfer>
+</data-extraction-rules>
