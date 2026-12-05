@@ -59,6 +59,7 @@
     // Long-press drag (press a word and drag without lifting): the selection
     // must have been made by the current touch, never an older one.
     var longPressActive = false;
+    var longPressWord = null;
     var lastTouchStart = -Infinity;
     var lastSelectionChange = -Infinity;
     var touchStartX = NaN, touchStartY = NaN, touchMovedEarly = false;
@@ -270,10 +271,65 @@
     }
     window.__kiTavernSelectionReport = function () { report(true); };
 
-    function setHandleDragging(isDragging) {
+    // ---- Released over a text field ---------------------------------------
+    // A page selection cannot end part-way into a textarea or input (its
+    // text is inside the field), so when a drag is let go over one Chromium
+    // ends the selection just before it, or drops it. Include the whole field
+    // instead, as when dragging fully past it, keeping the end that did not
+    // move. Selections made inside a field are left alone.
+    function isTextField(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.tagName === 'TEXTAREA') return true;
+        return el.tagName === 'INPUT' &&
+            /^(text|search|url|email|password|number|tel)?$/i.test(el.type || '');
+    }
+    function includeFieldAt(region, ended) {
+        if (!region || !region.isConnected || !Number.isFinite(ended.x) ||
+            !Number.isFinite(ended.y)) return;
+        var hit = document.elementFromPoint(ended.x, ended.y);
+        var field = hit && hit.closest ? hit.closest('textarea, input') : null;
+        if (!isTextField(field) || field === region || !inNode(region, field) ||
+            !field.parentNode) return;
+        var s = window.getSelection();
+        if (!s) return;
+        if (!hasPageSelection(s) && activeFieldSelection()) return;
+        if (hasPageSelection(s) && s.containsNode(field, false)) return;
+        var parent = field.parentNode;
+        var index = Array.prototype.indexOf.call(parent.childNodes, field);
+        // The end that did not move: Chromium keeps it as the anchor while a
+        // selection exists; if it dropped the selection, use the fixed end
+        // captured when the drag began (or, for hold-and-drag, the side of
+        // the long-pressed word away from the field).
+        var base = null;
+        if (hasPageSelection(s) && !inNode(field, s.anchorNode)) {
+            base = {node: s.anchorNode, offset: s.anchorOffset};
+        } else if (ended.node && ended.node.isConnected) {
+            base = {node: ended.node, offset: ended.offset};
+        } else if (ended.word && ended.word.start.node.isConnected) {
+            var fieldAfter = positionCmp(ended.word.start.node, ended.word.start.offset,
+                parent, index);
+            base = fieldAfter !== null && fieldAfter <= 0 ? ended.word.start : ended.word.end;
+        }
+        if (!base || base.node === field || field.contains(base.node)) return;
+        var order = positionCmp(base.node, base.offset, parent, index);
+        if (order === null) return;
+        try {
+            s.setBaseAndExtent(base.node, base.offset, parent, order <= 0 ? index + 1 : index);
+        } catch (_) { }
+    }
+
+    // endX/endY: where the drag was let go (CSS px), when the caller knows it.
+    function setHandleDragging(isDragging, endX, endY) {
         subpixelRemainder = 0;
         var endedRegion = activeRegion;
+        var ended = null;
         if (!isDragging && window.__stSelectionAnchorLock) {
+            ended = window.__stSelectionAnchorLock.state();
+            if (longPressActive) ended.word = longPressWord;
+            if (Number.isFinite(endX) && Number.isFinite(endY)) {
+                ended.x = endX;
+                ended.y = endY;
+            }
             window.__stSelectionAnchorLock.end(); // clears activeRegion
         }
         // Hit-test shielding is for chat drags only: in a settings panel it
@@ -283,6 +339,10 @@
         report(true);
         if (!isDragging) {
             // Chromium applies the final MOVE/UP asynchronously to this call.
+            if (endedRegion && ended) {
+                setTimeout(function () { includeFieldAt(endedRegion, ended); }, 80);
+                setTimeout(function () { includeFieldAt(endedRegion, ended); }, 240);
+            }
             setTimeout(confineChatSelection, 90);
             setTimeout(confineChatSelection, 260);
             if (endedRegion && endedRegion !== chat) {
@@ -666,6 +726,10 @@
                 if (Number.isFinite(y)) lastPointY = y;
             },
             lastX: function () { return lastPointX; },
+            // The fixed end and the last point of the drag, read as it ends.
+            state: function () {
+                return {node: lockedNode, offset: lockedOffset, x: lastPointX, y: lastPointY};
+            },
             check: repairIfNeeded,
             end: stop
         };
@@ -677,8 +741,12 @@
     window.__stLongPressDragBegin = function () {
         var s = window.getSelection();
         var region = null, isField = false, longPressDropdown = null;
+        longPressWord = null;
         if (lastSelectionChange > lastTouchStart && hasPageSelection(s)) {
             region = selectionRegion(s);
+            var word = s.getRangeAt(0);
+            longPressWord = {start: {node: word.startContainer, offset: word.startOffset},
+                end: {node: word.endContainer, offset: word.endOffset}};
         } else if (!hasPageSelection(s) && !touchMovedEarly &&
                 performance.now() - lastTouchStart >= 300) {
             // A genuine long press (no early movement) on a dropdown's text.
@@ -703,8 +771,9 @@
         return inPopup(region) ? 'popup' : 'panel';
     };
     // Ends only a long-press drag, never a handle drag begun meanwhile.
-    window.__stLongPressDragEnd = function () {
-        if (longPressActive) setHandleDragging(false);
+    // x/y: where the finger was let go (CSS px), on a normal release.
+    window.__stLongPressDragEnd = function (x, y) {
+        if (longPressActive) setHandleDragging(false, x, y);
     };
     window.addEventListener('touchstart', function (e) {
         lastTouchStart = performance.now();
@@ -740,5 +809,5 @@
     window.addEventListener('resize', function () { report(true); }, {passive:true});
     window.addEventListener('pageshow', function () { report(true); }, {passive:true});
     report(true);
-    return 'native-popup-handle-bridge-v10';
+    return 'native-popup-handle-bridge-v11';
 })();
