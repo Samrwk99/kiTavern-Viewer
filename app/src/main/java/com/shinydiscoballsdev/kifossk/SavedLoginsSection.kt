@@ -24,9 +24,11 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.SwitchCompat
 
 /**
- * The "Saved Logins" part of settings, like a browser's password list:
+ * The Saved Credentials page of settings, like a browser's password list:
+ * the "Save sign-in info" and "Auto sign-in" switches;
  * saved logins (tap to open and change; the password shows only after
  * unlocking with the phone's PIN, pattern or fingerprint), add and delete; the sites
  * chosen never to save ("excluded sites"); and clearing everything.
@@ -48,6 +50,14 @@ class SavedLoginsSection(
     init {
         root.findViewById<Button>(R.id.buttonAddLogin).setOnClickListener { showEditor(null) }
         root.findViewById<Button>(R.id.buttonClearLogins).setOnClickListener { confirmClearAll() }
+        root.findViewById<SwitchCompat>(R.id.switchSaveSignInInfo).apply {
+            isChecked = KioskPrefs.getSaveSignInInfo(context)
+            setOnCheckedChangeListener { _, on -> KioskPrefs.setSaveSignInInfo(context, on) }
+        }
+        root.findViewById<SwitchCompat>(R.id.switchAutoSignIn).apply {
+            isChecked = KioskPrefs.getAutoSignIn(context)
+            setOnCheckedChangeListener { _, on -> KioskPrefs.setAutoSignIn(context, on) }
+        }
         refresh()
     }
 
@@ -250,7 +260,7 @@ class SavedLoginsSection(
 
     private fun confirmClearAll() {
         track(AlertDialog.Builder(context)
-            .setTitle("Clear all saved logins?")
+            .setTitle("Clear all saved credentials?")
             .setMessage("Removes all saved login credentials and clears excluded sites. " +
                 "This can’t be undone.\n\nYou stay logged in until the app is closed.")
             .setPositiveButton("Clear") { _, _ ->

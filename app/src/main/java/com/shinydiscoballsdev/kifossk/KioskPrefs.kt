@@ -129,4 +129,20 @@ object KioskPrefs {
     fun setShowNotification(context: Context, value: Boolean) {
         getInstance(context).edit().putBoolean("show_notification", value).apply()
     }
+
+    /** Saved Credentials: offer to save a login after logging in (default on). */
+    fun getSaveSignInInfo(context: Context): Boolean =
+        getInstance(context).getBoolean("save_sign_in_info", true)
+
+    fun setSaveSignInInfo(context: Context, value: Boolean) {
+        getInstance(context).edit().putBoolean("save_sign_in_info", value).apply()
+    }
+
+    /** Saved Credentials: log in with a saved login automatically (default on). */
+    fun getAutoSignIn(context: Context): Boolean =
+        getInstance(context).getBoolean("auto_sign_in", true)
+
+    fun setAutoSignIn(context: Context, value: Boolean) {
+        getInstance(context).edit().putBoolean("auto_sign_in", value).apply()
+    }
 }

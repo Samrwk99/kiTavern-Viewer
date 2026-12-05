@@ -15,6 +15,7 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -65,7 +66,45 @@ class SettingsFragment : Fragment() {
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?
-    ): View = inflater.inflate(R.layout.fragment_settings, container, false)
+    ): View {
+        // The main settings page, with the Saved Credentials page over it
+        // (hidden until opened).
+        val root = FrameLayout(inflater.context)
+        root.addView(inflater.inflate(R.layout.fragment_settings, root, false))
+        root.addView(inflater.inflate(R.layout.fragment_saved_credentials, root, false))
+        return root
+    }
+
+    private var credentialsPage: View? = null
+
+    private fun isSubPageOpen(): Boolean = credentialsPage?.visibility == View.VISIBLE
+
+    private fun openSubPage() {
+        val page = credentialsPage ?: return
+        if (isSubPageOpen()) return
+        savedLogins?.refresh()
+        page.animate().cancel()
+        page.visibility = View.VISIBLE
+        page.translationX = (view?.width ?: page.width).toFloat()
+        page.animate().translationX(0f).setDuration(200)
+            .setInterpolator(DecelerateInterpolator()).start()
+    }
+
+    /** Back from Saved Credentials to the main settings page. False if it wasn't open. */
+    fun closeSubPage(): Boolean {
+        val page = credentialsPage ?: return false
+        if (!isSubPageOpen()) return false
+        savedLogins?.onLeave()
+        page.animate().cancel()
+        page.animate().translationX(page.width.toFloat()).setDuration(200)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                page.visibility = View.GONE
+                page.translationX = 0f
+            }
+            .start()
+        return true
+    }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -177,6 +216,10 @@ class SettingsFragment : Fragment() {
         }
         updateExternalBrowserPreference()
 
+        credentialsPage = view.findViewById(R.id.savedCredentialsPage)
+        view.findViewById<View>(R.id.rowSavedCredentials).setOnClickListener { openSubPage() }
+        view.findViewById<View>(R.id.buttonCredentialsBack).setOnClickListener { closeSubPage() }
+
         savedLogins = SavedLoginsSection(ctx, view) { intent, onResult ->
             unlockResult = onResult
             try {
@@ -190,9 +233,9 @@ class SettingsFragment : Fragment() {
         btnBatteryExemption.setOnClickListener { requestBatteryExemption(ctx) }
         btnBatterySettings.setOnClickListener { openAppBatterySettings(ctx) }
 
-        view.setBackgroundColor(
-            if (KioskPrefs.getTheme(ctx) == "light") 0xFFF5F5F5.toInt() else 0xFF1A1A2E.toInt()
-        )
+        val background = if (KioskPrefs.getTheme(ctx) == "light") 0xFFF5F5F5.toInt() else 0xFF1A1A2E.toInt()
+        view.setBackgroundColor(background)
+        credentialsPage?.setBackgroundColor(background)
         updateBatteryStatus(ctx)
     }
 
@@ -208,7 +251,8 @@ class SettingsFragment : Fragment() {
                 startX = event.rawX
                 startY = event.rawY
                 isDragging = false
-                view?.animate()?.cancel()
+                if (isSubPageOpen()) credentialsPage?.animate()?.cancel()
+                else view?.animate()?.cancel()
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -218,12 +262,34 @@ class SettingsFragment : Fragment() {
                     isDragging = true
                 }
                 if (isDragging) {
-                    view?.translationX = deltaX
+                    // Saved Credentials open: it follows the finger rightwards
+                    // only (swiping it away goes back to settings).
+                    if (isSubPageOpen()) credentialsPage?.translationX = deltaX.coerceAtLeast(0f)
+                    else view?.translationX = deltaX
                     return true
                 }
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (isDragging && isSubPageOpen()) {
+                    val page = credentialsPage ?: return false
+                    val deltaX = event.rawX - startX
+                    if (deltaX > swipeThreshold) {
+                        savedLogins?.onLeave()
+                        page.animate().translationX(page.width.toFloat()).setDuration(200)
+                            .setInterpolator(DecelerateInterpolator())
+                            .withEndAction {
+                                page.visibility = View.GONE
+                                page.translationX = 0f
+                            }
+                            .start()
+                    } else {
+                        page.animate().translationX(0f).setDuration(150)
+                            .setInterpolator(DecelerateInterpolator()).start()
+                    }
+                    isDragging = false
+                    return true
+                }
                 if (isDragging) {
                     val deltaX = event.rawX - startX
                     val fragmentView = view ?: return false
@@ -356,6 +422,7 @@ class SettingsFragment : Fragment() {
     override fun onDestroyView() {
         savedLogins?.onLeave(force = true)
         savedLogins = null
+        credentialsPage = null
         super.onDestroyView()
     }
 }

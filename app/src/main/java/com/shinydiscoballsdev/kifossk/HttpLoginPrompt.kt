@@ -23,11 +23,13 @@ import androidx.appcompat.app.AppCompatActivity
  * showing anything (SillyTavern's basicAuthMode, or a proxy in front of it),
  * the way a browser does:
  *
- * - A saved login for the server is used automatically (the last one used).
+ * - A saved login for the server is used automatically (the last one used),
+ *   unless "Auto sign-in" is off in Saved Credentials.
  * - Otherwise, or if it's rejected, a login box asks, listing any saved
  *   logins to pick from, and saying so when a login was wrong.
  * - After a typed login works, "Save login?" (Save / Not now / Never for
- *   this site), or "Update saved password?" for a known username.
+ *   this site), or "Update saved password?" for a known username, unless
+ *   "Save sign-in info" is off in Saved Credentials.
  *
  * Android keeps an accepted login until the app is closed, so reloads and
  * the server dropping out don't ask again.
@@ -83,7 +85,9 @@ class HttpLoginPrompt(
                 handler.proceed(lastSentUser, lastSentPassword)
                 return
             }
-            val saved = SavedLogins.loginsFor(activity, site.key).firstOrNull()
+            // "Auto sign-in" off: show the box (with the saved logins to pick).
+            val saved = if (KioskPrefs.getAutoSignIn(activity))
+                SavedLogins.loginsFor(activity, site.key).firstOrNull() else null
             if (saved != null) {
                 send(listOf(handler), site, saved.username, saved.password, saved.id)
                 return
@@ -106,6 +110,8 @@ class HttpLoginPrompt(
             SavedLogins.markUsed(activity, p.savedId)
             return
         }
+        // "Save sign-in info" off, or a site chosen never to save: don't offer.
+        if (!KioskPrefs.getSaveSignInInfo(activity)) return
         if (SavedLogins.isNever(activity, p.site.key)) return
         val existing = SavedLogins.find(activity, p.site.key, p.username)
         when {

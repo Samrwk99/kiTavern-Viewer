@@ -249,6 +249,8 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (findOnPageBar?.dismiss() == true) return
+                // Inside Saved Credentials: Back returns to the main settings page.
+                if (settingsFragment?.closeSubPage() == true) return
                 if (settingsFragment != null) closeSettings() else showSettings()
             }
         })
