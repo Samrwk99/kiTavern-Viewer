@@ -41,6 +41,12 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     companion object {
         private const val TAG = "KiTavernHandleBridge"
         private const val BRIDGE = "STSelectionBridge"
+        // Hold-and-drag in the chat just after a long press that closed the
+        // keyboard: wait this long after the keyboard last changed before
+        // letting the drag start (the chat is still resizing until then),
+        // and never longer than KEYBOARD_MAX_WAIT_MS in all.
+        private const val KEYBOARD_SETTLE_MS = 220L
+        private const val KEYBOARD_MAX_WAIT_MS = 900L
         private const val EDGE_ZONE_DP = 52f
         private const val MAX_OVERSHOOT_DP = 96f
         private const val MIN_SPEED_DP_S = 45f
@@ -76,6 +82,15 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     // Cached hints only. A grab is intercepted only after JavaScript confirms,
     // at that moment, that the live selection is inside a scroll region.
     @Volatile private var hasRegionSelection = false
+    // The keyboard, as MainActivity sees it (see onKeyboardChanged).
+    @Volatile private var keyboardShown = false
+    @Volatile private var keyboardChangedAt = 0L
+    // A hold-and-drag waiting for the keyboard to finish closing: the latest
+    // move, held back from Chromium, and when the wait began.
+    private var lpHeldMove: MotionEvent? = null
+    private var lpHoldStartedAt = 0L
+    private var lpCatchUpMove: MotionEvent? = null
+    private val lpKeyboardCheck = Runnable { lpResumeAfterKeyboard() }
     @Volatile private var regionIsChat = true
     // Speed profile of the drag in progress: #chat (fast, accelerating) or a
     // settings panel / text field (gentle, constant).
@@ -870,6 +885,91 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
      * Returns true only for events this class has itself forwarded (with a
      * clamped position) to the WebView during an assisted long-press drag.
      */
+    /**
+     * Called by MainActivity whenever the keyboard shows or hides. A long
+     * press in the chat while typing closes the keyboard, and the chat then
+     * resizes and moves under the still finger for a moment. Dragging during
+     * that made the selection creep or jump and could stop the drag working,
+     * so the drag waits until the keyboard has finished closing.
+     */
+    fun onKeyboardChanged(visible: Boolean) {
+        keyboardShown = visible
+        keyboardChangedAt = SystemClock.uptimeMillis()
+    }
+
+    private fun keyboardSettling(): Boolean =
+        keyboardShown || SystemClock.uptimeMillis() - keyboardChangedAt < KEYBOARD_SETTLE_MS
+
+    private fun clearHeldMove() {
+        webView.removeCallbacks(lpKeyboardCheck)
+        lpHeldMove?.recycle()
+        lpHeldMove = null
+        lpHoldStartedAt = 0L
+    }
+
+    /**
+     * True while a move of a chat hold-and-drag is held back because the
+     * keyboard is still closing: Chromium doesn't get it, so the selection
+     * stays on the long-pressed word instead of following the moving text.
+     */
+    private fun lpWaitForKeyboard(event: MotionEvent): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val elapsed = event.eventTime - lpDownTime
+        // The page's report of the new selection can arrive after the first
+        // drag moves (it comes from another thread). The keyboard starting to
+        // close during this touch means the same thing: the long press has
+        // selected text and taken the focus off the chat box. Until one of
+        // those, nothing is moving yet, so Chromium keeps getting the moves.
+        val reported = lastSelectionReportMs > lpDownTime
+        val keyboardClosedNow = keyboardChangedAt > lpDownTime && !keyboardShown
+        val longPressed = elapsed >= 250L && (reported || keyboardClosedNow)
+        // Once the report is in, only a page selection in the chat waits.
+        if (!longPressed || (reported && (!hasRegionSelection || !regionIsChat))) {
+            clearHeldMove()
+            return false
+        }
+        if (lpHeldMove == null) {
+            if (!keyboardSettling()) return false
+            lpHoldStartedAt = now
+        }
+        if (keyboardSettling() && now - lpHoldStartedAt < KEYBOARD_MAX_WAIT_MS) {
+            lpHeldMove?.recycle()
+            lpHeldMove = MotionEvent.obtain(event)
+            webView.removeCallbacks(lpKeyboardCheck)
+            webView.postDelayed(lpKeyboardCheck, 40L)
+            // The finger is dragging: keep the toolbar away meanwhile too.
+            holdSelectionMenu(true)
+            return true
+        }
+        clearHeldMove()
+        return false
+    }
+
+    // The keyboard has settled while the finger is held still: start the drag
+    // now, from where the finger is, without waiting for it to move again.
+    private fun lpResumeAfterKeyboard() {
+        val held = lpHeldMove ?: return
+        if (closed || lpState != LongPressState.IDLE) {
+            clearHeldMove()
+            return
+        }
+        if (keyboardSettling() &&
+            SystemClock.uptimeMillis() - lpHoldStartedAt < KEYBOARD_MAX_WAIT_MS) {
+            webView.postDelayed(lpKeyboardCheck, 40L)
+            return
+        }
+        lpHeldMove = null
+        lpHoldStartedAt = 0L
+        lpCatchUpMove?.recycle()
+        lpCatchUpMove = MotionEvent.obtain(held)
+        lpMaybeBegin(held)
+        held.recycle()
+        if (lpState != LongPressState.CHECKING) {
+            lpCatchUpMove?.recycle()
+            lpCatchUpMove = null
+        }
+    }
+
     private fun holdSelectionMenu(hold: Boolean) {
         (webView as? FindOnPageWebView)?.holdSelectionMenu(hold)
     }
@@ -879,6 +979,9 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 lpFlushPendingRelease()
+                clearHeldMove()
+                lpCatchUpMove?.recycle()
+                lpCatchUpMove = null
                 lpGeneration++
                 lpState = if (event.pointerCount == 1 && !dragging)
                     LongPressState.IDLE else LongPressState.NATIVE
@@ -910,6 +1013,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                     LongPressState.IDLE -> {
                         lpRawX = event.rawX
                         lpRawY = event.rawY
+                        if (lpWaitForKeyboard(event)) return true
                         lpChromiumX = event.rawX
                         lpChromiumY = event.rawY
                         lpMaybeBegin(event)
@@ -925,6 +1029,9 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 return false
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                clearHeldMove()
+                lpCatchUpMove?.recycle()
+                lpCatchUpMove = null
                 if (lpState == LongPressState.ASSIST) {
                     lpRelease(event)
                     holdSelectionMenu(false)
@@ -1003,6 +1110,14 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 lpState = LongPressState.ASSIST
                 // Take the selection out of the dropdown right away.
                 if (lpPageDriven) lpDriveSelection(clampAndVelocity(lpRawX, lpRawY))
+                // Begun after waiting for the keyboard: catch the selection
+                // up to where the finger is now.
+                lpCatchUpMove?.let { move ->
+                    lpCatchUpMove = null
+                    holdSelectionMenu(true)
+                    lpMove(move)
+                    move.recycle()
+                }
             }
         } catch (error: RuntimeException) {
             Log.w(TAG, "Long-press drag check unavailable", error)

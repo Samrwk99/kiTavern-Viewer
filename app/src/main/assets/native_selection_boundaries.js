@@ -54,6 +54,23 @@
     // The scroll region of the assisted drag in progress (#chat or a panel),
     // and the region of the current selection used for geometry reports.
     var activeRegion = null;
+    var lastTouchY = NaN; // the finger, while a hold-and-drag reaches the page as touches
+    // Where the selection's moving end last was while inside the chat (CSS y).
+    var lastChatFocusY = NaN;
+    function noteChatFocus(s) {
+        if (!hasPageSelection(s) || !inChat(s.anchorNode)) {
+            if (!hasPageSelection(s)) lastChatFocusY = NaN;
+            return;
+        }
+        if (!inChat(s.focusNode)) return;
+        try {
+            var r = document.createRange();
+            r.setStart(s.focusNode, s.focusOffset);
+            r.collapse(true);
+            var rect = r.getBoundingClientRect();
+            if (rect && (rect.top || rect.bottom)) lastChatFocusY = (rect.top + rect.bottom) / 2;
+        } catch (_) { }
+    }
     var reportRegion = null;
     var activeIsField = false;
     // Long-press drag (press a word and drag without lifting): the selection
@@ -563,7 +580,22 @@
         var order = positionCmp(s.focusNode, s.focusOffset, chat, 0);
         if (order === null) return;
         var lock = window.__stSelectionAnchorLock;
-        var target = chatEdgeCaret(order > 0, lock ? lock.lastX() : NaN);
+        // Which edge to pull back to: where the finger is, when known. Page
+        // order can't tell: SillyTavern's background (#bg1) comes before the
+        // chat in the page but lies behind all of it, so an end that strayed
+        // onto it (e.g. into the space the keyboard just left) was pulled to
+        // the TOP edge, selecting everything up to the top of the chat.
+        // Best guide: where the moving end last was while still in the chat
+        // (it can only have strayed past the nearer edge). Else the finger.
+        var below = order > 0;
+        var cr = chat.getBoundingClientRect();
+        var guideY = lastChatFocusY;
+        if (!Number.isFinite(guideY)) {
+            guideY = lock ? lock.state().y : NaN;
+            if (!Number.isFinite(guideY) || longPressActive) guideY = lastTouchY;
+        }
+        if (Number.isFinite(guideY)) below = guideY > cr.top + cr.height / 2;
+        var target = chatEdgeCaret(below, lock ? lock.lastX() : NaN);
         if (!target) return;
         if (positionCmp(s.anchorNode, s.anchorOffset, target.node, target.offset) === 0) return;
         lastConfine = now;
@@ -1304,12 +1336,14 @@
     window.addEventListener('touchstart', function (e) {
         lastTouchStart = performance.now();
         var t = e.touches && e.touches[0];
+        lastTouchY = t ? t.clientY : NaN;
         touchStartX = t ? t.clientX : NaN;
         touchStartY = t ? t.clientY : NaN;
         touchMovedEarly = !!(e.touches && e.touches.length > 1);
     }, {capture:true, passive:true});
     // Movement before the long-press time means a scroll, not a long press.
     window.addEventListener('touchmove', function (e) {
+        if (e.touches && e.touches.length === 1) lastTouchY = e.touches[0].clientY;
         if (touchMovedEarly || performance.now() - lastTouchStart > 350) return;
         var t = e.touches && e.touches[0];
         if (!t || Math.abs(t.clientX - touchStartX) > 12 ||
@@ -1331,6 +1365,7 @@
     document.addEventListener('selectionchange', function () {
         if (hasPageSelection(window.getSelection())) lastSelectionChange = performance.now();
         releaseFieldFocus(window.getSelection());
+        noteChatFocus(window.getSelection());
         window.__stSelectionAnchorLock.check();
         scheduleConfine();
         updateMirrors();
@@ -1369,5 +1404,5 @@
         if (shellForResize) resizeWatcher.observe(shellForResize);
     }
     report(true);
-    return 'native-popup-handle-bridge-v28';
+    return 'native-popup-handle-bridge-v29';
 })();

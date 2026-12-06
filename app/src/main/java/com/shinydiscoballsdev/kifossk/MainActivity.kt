@@ -365,6 +365,9 @@ class MainActivity : AppCompatActivity() {
                 keyboardIsVisible = visible
                 keyboardInsetBottomPx = bottom
                 scheduleKeyboardLiftUpdate()
+                // A hold-and-drag in the chat waits for the keyboard to finish
+                // closing (the chat moves under the finger until then).
+                selectionAutoScroller?.onKeyboardChanged(visible)
             }
 
             // We handle IME occlusion in JavaScript. Tell WebView that this inset
