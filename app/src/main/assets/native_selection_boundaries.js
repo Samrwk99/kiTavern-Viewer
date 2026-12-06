@@ -269,7 +269,8 @@
             geometry === chat && !(activeRegion ? activeIsField : fieldOnly), r.left, r.top, r.right, r.bottom,
             Math.max(1, window.innerWidth), Math.max(1, window.innerHeight),
             geometry.scrollTop > 0.5,
-            geometry.scrollTop + geometry.clientHeight < geometry.scrollHeight - 0.5
+            geometry.scrollTop + geometry.clientHeight < geometry.scrollHeight - 0.5 &&
+                !(mirrorHold && geometry === mirrorHold.mirror && mirrorAtBottom(mirrorHold))
         );
     }
     window.__kiTavernSelectionReport = function () { report(true); };
@@ -456,6 +457,12 @@
                 } else if (activeRegion.scrollTop < scrollBefore) {
                     heldBox.scrolledUp = true;
                     heldBox.scrolledDown = false;
+                    heldBox.endDown = false;
+                } else if (step > 0) {
+                    // Asked to scroll down and it didn't move: it's at its end,
+                    // even if fractional pixels make the sums say otherwise.
+                    heldBox.endDown = true;
+                    heldBox.scrolledDown = true;
                 }
                 // It may have just reached its end: no more scroll steps
                 // come after that, so check for letting the marker out now.
@@ -1081,6 +1088,12 @@
         }
         return null;
     }
+    // At the bottom of its text. On many phones scroll positions are
+    // fractional, so the very end can sit up to a pixel short of the sums.
+    function mirrorAtBottom(hold) {
+        var m = hold.mirror;
+        return !!hold.endDown || m.scrollTop + m.clientHeight >= m.scrollHeight - 1.5;
+    }
     function mirrorPoint(x, y, afterScroll) {
         var hold = mirrorHold;
         if (!hold || !hold.release || activeRegion !== hold.mirror || !Number.isFinite(y)) return;
@@ -1098,10 +1111,10 @@
             if (dy > 2) { hold.upTravel = 0; hold.scrolledUp = false; }
         } else if (dy < 0) {
             hold.upTravel -= dy;
-            if (dy < -2) { hold.downTravel = 0; hold.scrolledDown = false; }
+            if (dy < -2) { hold.downTravel = 0; hold.scrolledDown = false; hold.endDown = false; }
         }
         var atTop = m.scrollTop <= 0.5;
-        var atBottom = m.scrollTop + m.clientHeight >= m.scrollHeight - 0.5;
+        var atBottom = mirrorAtBottom(hold);
         // Let it out only when the drag is heading toward that edge (not just
         // because it began on the first or last visible line), the box has
         // nothing left to scroll that way, and the point has reached the edge.
@@ -1268,5 +1281,5 @@
     }, {passive:true});
     window.addEventListener('pageshow', function () { report(true); }, {passive:true});
     report(true);
-    return 'native-popup-handle-bridge-v21';
+    return 'native-popup-handle-bridge-v22';
 })();
