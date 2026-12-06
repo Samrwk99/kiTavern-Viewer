@@ -870,6 +870,10 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
      * Returns true only for events this class has itself forwarded (with a
      * clamped position) to the WebView during an assisted long-press drag.
      */
+    private fun holdSelectionMenu(hold: Boolean) {
+        (webView as? FindOnPageWebView)?.holdSelectionMenu(hold)
+    }
+
     fun onWebViewTouch(event: MotionEvent): Boolean {
         if (closed || !pageReady) return false
         when (event.actionMasked) {
@@ -894,8 +898,12 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                     LongPressState.ASSIST -> {
                         if (event.pointerCount != 1) {
                             lpStopAssist()
+                            holdSelectionMenu(false)
                             return false
                         }
+                        // Chromium doesn't know the app is driving this drag:
+                        // keep its Copy/Paste toolbar hidden until the finger lifts.
+                        holdSelectionMenu(true)
                         lpMove(event)
                         return true
                     }
@@ -919,14 +927,17 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (lpState == LongPressState.ASSIST) {
                     lpRelease(event)
+                    holdSelectionMenu(false)
                     return true
                 }
+                holdSelectionMenu(false)
                 lpState = LongPressState.NATIVE
                 return false
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 // A second finger: stop assisting and let Chromium have the rest.
                 if (lpState == LongPressState.ASSIST) lpStopAssist()
+                holdSelectionMenu(false)
                 lpState = LongPressState.NATIVE
                 return false
             }
@@ -999,10 +1010,14 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         }
     }
 
-    private fun endLongPressInPage() {
+    // releaseX/Y: where the finger was let go (screen px), on a normal release,
+    // so the page can include a text field the drag ended over.
+    private fun endLongPressInPage(releaseX: Float = Float.NaN, releaseY: Float = Float.NaN) {
+        val point = if (releaseX.isFinite() && releaseY.isFinite())
+            "${screenToCssX(releaseX)},${screenToCssY(releaseY)}" else ""
         try {
             webView.evaluateJavascript(
-                "window.__stLongPressDragEnd && window.__stLongPressDragEnd();", null
+                "window.__stLongPressDragEnd && window.__stLongPressDragEnd($point);", null
             )
         } catch (_: RuntimeException) { }
     }
@@ -1045,7 +1060,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
             // finger: it ends its drag and shows the markers on the page's
             // selection, without moving it.
             forwardToWebView(event.actionMasked, lpChromiumX, lpChromiumY, event.eventTime)
-            lpEnd()
+            if (event.actionMasked == MotionEvent.ACTION_UP) lpEnd(lpFedX, lpFedY) else lpEnd()
             return
         }
         val release = PendingRelease(event.actionMasked, event.eventTime)
@@ -1074,7 +1089,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
             forwardToWebView(MotionEvent.ACTION_MOVE, lpFedX, lpFedY, release.eventTime)
         }
         forwardToWebView(release.action, lpFedX, lpFedY, release.eventTime)
-        lpEnd()
+        if (release.action == MotionEvent.ACTION_UP) lpEnd(lpFedX, lpFedY) else lpEnd()
     }
 
     // A new touch began while an UP was still waiting for scroll steps.
@@ -1109,7 +1124,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         }
     }
 
-    private fun lpEnd() {
+    private fun lpEnd(releaseX: Float = Float.NaN, releaseY: Float = Float.NaN) {
         lpState = LongPressState.NATIVE
         lpPageDriven = false
         lpPendingRelease = null
@@ -1117,7 +1132,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         lpScrolled = false
         lpGeneration++ // ignore late scroll acknowledgements
         resetAcceleration()
-        endLongPressInPage()
+        endLongPressInPage(releaseX, releaseY)
     }
 
     private fun forwardToWebView(action: Int, screenX: Float, screenY: Float, whenMs: Long) {

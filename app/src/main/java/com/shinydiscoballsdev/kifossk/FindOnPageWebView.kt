@@ -2,6 +2,7 @@ package com.shinydiscoballsdev.kifossk
 
 import android.content.Context
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.ActionMode
 import android.view.Menu
 import android.view.MenuItem
@@ -27,6 +28,39 @@ internal class FindOnPageWebView(context: Context) : WebView(context) {
             "(function(){var s=window.getSelection();return s?s.toString():'';})()"
     }
 
+    // Chromium's floating Copy/Paste toolbar, while it exists.
+    private var selectionMode: ActionMode? = null
+    private var menuHeld = false
+    private var lastHideAt = 0L
+
+    /**
+     * Keeps the selection toolbar out of the way while the app drives a drag
+     * Chromium can't see as one (hold-and-drag: the app moves the selection
+     * for it), then brings it back when the finger lifts. Chromium already
+     * does this itself for drags of its own markers.
+     */
+    fun holdSelectionMenu(hold: Boolean) {
+        val mode = selectionMode
+        if (hold) {
+            menuHeld = true
+            val now = SystemClock.uptimeMillis()
+            // hide() lasts a few seconds at most: renew it while the drag goes on.
+            if (mode != null && now - lastHideAt > 400) {
+                lastHideAt = now
+                hideFloating(mode, 2_500L)
+            }
+        } else if (menuHeld) {
+            menuHeld = false
+            lastHideAt = 0L
+            if (mode != null) hideFloating(mode, 0L) // 0 = show again now
+        }
+    }
+
+    private fun hideFloating(mode: ActionMode, duration: Long) {
+        if (mode.type != ActionMode.TYPE_FLOATING) return
+        try { mode.hide(duration) } catch (_: RuntimeException) { }
+    }
+
     private fun wrap(callback: ActionMode.Callback): ActionMode.Callback =
         if (callback is FindActionModeCallback) callback else FindActionModeCallback(callback)
 
@@ -50,6 +84,12 @@ internal class FindOnPageWebView(context: Context) : WebView(context) {
         override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
             if (!original.onCreateActionMode(mode, menu)) return false
             addFindItem(menu)
+            selectionMode = mode
+            // Started in the middle of a hold-and-drag: keep it hidden too.
+            if (menuHeld) {
+                lastHideAt = SystemClock.uptimeMillis()
+                post { if (menuHeld && selectionMode === mode) hideFloating(mode, 2_500L) }
+            }
             return true
         }
 
@@ -79,6 +119,7 @@ internal class FindOnPageWebView(context: Context) : WebView(context) {
         }
 
         override fun onDestroyActionMode(mode: ActionMode) {
+            if (selectionMode === mode) selectionMode = null
             original.onDestroyActionMode(mode)
         }
 

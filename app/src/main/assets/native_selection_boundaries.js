@@ -1317,8 +1317,20 @@
     }, {capture:true, passive:true});
 
     // Capture: text fields fire selectionchange/select at the field itself.
+    // A selection made in the page while a text box (e.g. the chat box) still
+    // has focus: take the focus off that box, as a browser does. Left
+    // focused, Chromium keeps treating the selection as belonging to a box
+    // being typed in, so its Copy/Paste menu keeps popping up and vanishing
+    // during the drag and the marker's position gets confused.
+    function releaseFieldFocus(s) {
+        var el = document.activeElement;
+        if (!isTextField(el) || !hasPageSelection(s)) return;
+        if (inNode(el, s.anchorNode) || inNode(el, s.focusNode)) return;
+        try { el.blur(); } catch (_) { }
+    }
     document.addEventListener('selectionchange', function () {
         if (hasPageSelection(window.getSelection())) lastSelectionChange = performance.now();
+        releaseFieldFocus(window.getSelection());
         window.__stSelectionAnchorLock.check();
         scheduleConfine();
         updateMirrors();
@@ -1357,5 +1369,5 @@
         if (shellForResize) resizeWatcher.observe(shellForResize);
     }
     report(true);
-    return 'native-popup-handle-bridge-v27';
+    return 'native-popup-handle-bridge-v28';
 })();
