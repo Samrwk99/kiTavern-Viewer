@@ -1339,6 +1339,23 @@
         report(true);
     }, {passive:true});
     window.addEventListener('pageshow', function () { report(true); }, {passive:true});
+    // The chat (or the panel being selected in) changing size during a
+    // selection, e.g. while the keyboard slides away: re-measure, so the
+    // markers are held to the area as it is now, not as it was.
+    if (window.ResizeObserver) {
+        var resizeQueued = false;
+        var resizeWatcher = new ResizeObserver(function () {
+            if (resizeQueued) return;
+            resizeQueued = true;
+            requestAnimationFrame(function () {
+                resizeQueued = false;
+                if (activeRegion || hasPageSelection(window.getSelection())) report(true);
+            });
+        });
+        if (chat) resizeWatcher.observe(chat);
+        var shellForResize = document.getElementById('sheld');
+        if (shellForResize) resizeWatcher.observe(shellForResize);
+    }
     report(true);
-    return 'native-popup-handle-bridge-v26';
+    return 'native-popup-handle-bridge-v27';
 })();

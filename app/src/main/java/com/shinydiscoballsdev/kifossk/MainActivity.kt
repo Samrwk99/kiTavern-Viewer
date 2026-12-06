@@ -783,7 +783,14 @@ class MainActivity : AppCompatActivity() {
                 function schedule() {
                     if (scheduled) return;
                     scheduled = true;
-                    window.requestAnimationFrame(positionComposer);
+                    window.requestAnimationFrame(function () {
+                        positionComposer();
+                        // The keyboard's edge or the chat's height may just have
+                        // changed (e.g. the keyboard closing because a long-press
+                        // in the chat took focus out of the chat box): have the
+                        // selection code re-measure its area straight away.
+                        if (window.__kiTavernSelectionReport) window.__kiTavernSelectionReport();
+                    });
                 }
 
                 window.__kiTavernKeyboardLift = {
