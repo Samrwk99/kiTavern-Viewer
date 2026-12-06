@@ -54,6 +54,23 @@
     // The scroll region of the assisted drag in progress (#chat or a panel),
     // and the region of the current selection used for geometry reports.
     var activeRegion = null;
+    var lastTouchY = NaN; // the finger, while a hold-and-drag reaches the page as touches
+    // Where the selection's moving end last was while inside the chat (CSS y).
+    var lastChatFocusY = NaN;
+    function noteChatFocus(s) {
+        if (!hasPageSelection(s) || !inChat(s.anchorNode)) {
+            if (!hasPageSelection(s)) lastChatFocusY = NaN;
+            return;
+        }
+        if (!inChat(s.focusNode)) return;
+        try {
+            var r = document.createRange();
+            r.setStart(s.focusNode, s.focusOffset);
+            r.collapse(true);
+            var rect = r.getBoundingClientRect();
+            if (rect && (rect.top || rect.bottom)) lastChatFocusY = (rect.top + rect.bottom) / 2;
+        } catch (_) { }
+    }
     var reportRegion = null;
     var activeIsField = false;
     // Long-press drag (press a word and drag without lifting): the selection
@@ -67,6 +84,9 @@
     var dropdownDrag = null;
     // Hold-and-drag from a dropdown: the page drives the selection itself.
     var pageDrivenDropdown = null;
+    // Hold-and-drag in the chat begun while the keyboard was up: the page
+    // drives the selection itself (see chatDriveTo). Holds the long-pressed word.
+    var pageDrivenChat = null;
 
     function inNode(root, node) {
         return !!(root && node && (node === root || root.contains(node)));
@@ -180,6 +200,7 @@
     // Called by the native side for every move of a page-driven drag (and
     // after each scroll step), with the clamped finger point.
     window.__stDropdownDragTo = function (x, y) {
+        if (pageDrivenChat) { chatDriveTo(x, y); return; }
         var dropdown = pageDrivenDropdown;
         if (!dropdown || !Number.isFinite(x) || !Number.isFinite(y)) return;
         var r = dropdown.getBoundingClientRect();
@@ -479,7 +500,7 @@
                 mirrorPoint(pointX, pointY, true);
             }
             // New text has scrolled under the finger: extend to it.
-            if (pageDrivenDropdown) window.__stDropdownDragTo(pointX, pointY);
+            if (pageDrivenDropdown || pageDrivenChat) window.__stDropdownDragTo(pointX, pointY);
         }
         report(true);
     };
@@ -563,7 +584,22 @@
         var order = positionCmp(s.focusNode, s.focusOffset, chat, 0);
         if (order === null) return;
         var lock = window.__stSelectionAnchorLock;
-        var target = chatEdgeCaret(order > 0, lock ? lock.lastX() : NaN);
+        // Which edge to pull back to: where the finger is, when known. Page
+        // order can't tell: SillyTavern's background (#bg1) comes before the
+        // chat in the page but lies behind all of it, so an end that strayed
+        // onto it (e.g. into the space the keyboard just left) was pulled to
+        // the TOP edge, selecting everything up to the top of the chat.
+        // Best guide: where the moving end last was while still in the chat
+        // (it can only have strayed past the nearer edge). Else the finger.
+        var below = order > 0;
+        var cr = chat.getBoundingClientRect();
+        var guideY = lastChatFocusY;
+        if (!Number.isFinite(guideY)) {
+            guideY = lock ? lock.state().y : NaN;
+            if (!Number.isFinite(guideY) || longPressActive) guideY = lastTouchY;
+        }
+        if (Number.isFinite(guideY)) below = guideY > cr.top + cr.height / 2;
+        var target = chatEdgeCaret(below, lock ? lock.lastX() : NaN);
         if (!target) return;
         if (positionCmp(s.anchorNode, s.anchorOffset, target.node, target.offset) === 0) return;
         lastConfine = now;
@@ -715,8 +751,10 @@
             return node === lockedNode && offset === lockedOffset;
         }
         function stop() {
+            flushChatDrive();
             dropdownDrag = null;
             pageDrivenDropdown = null;
+            pageDrivenChat = null;
             longPressActive = false;
             activeRegion = null;
             activeIsField = false;
@@ -1260,7 +1298,14 @@
     // Called by the native side once a finger that long-pressed a word starts
     // dragging. Same regions and same scrolling as a handle drag; no DOM
     // endpoint repair (Chromium decides which end moves with the finger).
-    window.__stLongPressDragBegin = function () {
+    // drive: true when the keyboard was up during this touch; a chat drag is
+    // then driven by the page (answer 'chat:drive', see __stChatDriveBegin).
+    window.__stLongPressDragBegin = function (drive) {
+        var answer = longPressDragBegin();
+        if (answer === 'chat' && drive && window.__stChatDriveBegin()) answer = 'chat:drive';
+        return answer;
+    };
+    function longPressDragBegin() {
         var s = window.getSelection();
         var region = null, isField = false, longPressDropdown = null;
         longPressWord = null;
@@ -1291,6 +1336,198 @@
         if (longPressDropdown) return inPopup(region) ? 'dropdown:popup' : 'dropdown';
         if (region === chat && !isField) return 'chat';
         return inPopup(region) ? 'popup' : 'panel';
+    }
+    // A chat hold-and-drag begun while the keyboard was up. Chromium sets up
+    // its own hold-drag at the long press, while the chat is still its
+    // keyboard-up size; the keyboard then closes and the text moves under the
+    // finger, and Chromium's drag goes wrong: it jumps to the top or bottom of
+    // the chat, crawls, or stops. So for these the page moves the selection
+    // itself, as for dropdowns: the long-pressed word stays selected and the
+    // other end goes to the text under the (clamped) finger, on every move and
+    // every edge-scroll step. Chromium only gets the end of the touch, and
+    // then shows its markers on the selection as usual.
+    window.__stChatDriveBegin = function () {
+        if (!longPressActive || activeRegion !== chat || !longPressWord ||
+            !longPressWord.start.node.isConnected || !longPressWord.end.node.isConnected) {
+            return false;
+        }
+        pageDrivenChat = longPressWord;
+        startCatchUp(longPressWord);
+        return true;
+    };
+    // The text position under a point in the chat, or null. Only text counts:
+    // over a gap, picture or button, caretRangeFromPoint can answer with the
+    // chat's start or end, which is the very jump this avoids. Between lines,
+    // paragraphs or messages the nearest text above or below is used, looked
+    // for in small steps either way (on a tie, the way the finger is going),
+    // so the end follows the finger line by line instead of stopping in a gap
+    // and then skipping ahead once the finger reaches text again. Left of the
+    // text (over an avatar, say) counts as the start of the line there.
+    var DRIVE_REACH = 48, DRIVE_STEP = 3;
+    function textCaret(x, y) {
+        var caret = document.caretRangeFromPoint(x, y);
+        return caret && caret.startContainer.nodeType === 3 && inChat(caret.startContainer)
+            ? {node: caret.startContainer, offset: caret.startOffset} : null;
+    }
+    function textColumnX(x, y) {
+        var el = document.elementFromPoint(x, y);
+        var mes = el && el.closest ? el.closest('#chat .mes') : null;
+        var text = mes && mes.querySelector('.mes_text');
+        if (!text) return NaN;
+        var r = text.getBoundingClientRect();
+        if (r.width < 4) return NaN;
+        return Math.max(r.left + 1, Math.min(r.right - 1, x));
+    }
+    function chatTextAt(x, y, direction) {
+        if (!document.caretRangeFromPoint) return null;
+        var box = visibleRect(chat);
+        if (box.right - box.left < 10 || box.bottom - box.top < 10) return null;
+        x = Math.max(box.left + 3, Math.min(box.right - 3, x));
+        y = Math.max(box.top + 2, Math.min(box.bottom - 2, y));
+        var hit = textCaret(x, y);
+        if (hit) return hit;
+        var columnX = textColumnX(x, y);
+        if (Number.isFinite(columnX) && columnX !== x) {
+            hit = textCaret(columnX, y);
+            if (hit) return hit;
+        }
+        var first = direction < 0 ? -1 : 1;
+        for (var d = DRIVE_STEP; d <= DRIVE_REACH; d += DRIVE_STEP) {
+            for (var k = 0; k < 2; k++) {
+                var py = y + (k === 0 ? first : -first) * d;
+                if (py < box.top + 2 || py > box.bottom - 2) continue;
+                hit = textCaret(x, py) ||
+                    (Number.isFinite(columnX) && columnX !== x ? textCaret(columnX, py) : null);
+                if (hit) return hit;
+            }
+        }
+        return null;
+    }
+    // Moves arrive faster than the screen redraws (and each re-lays out the
+    // page), so they're applied at most once per frame, always with the latest
+    // point: the end moves every frame instead of catching up in jumps.
+    //
+    // At the start the finger has usually already moved on from the pressed
+    // word (it kept moving while the keyboard closed). Rather than jumping
+    // there in one go, the end sweeps from the word to the finger over a
+    // fraction of a second, fast at first and slowing as it arrives; from then
+    // on it follows the finger directly, with no lag.
+    var DRIVE_EASE_MS = 9, DRIVE_CATCH_UP_MAX_MS = 75;
+    var driveTarget = null, driveFrame = 0, driveLastY = NaN, driveDirection = 1;
+    var driveShown = null, driveCatchUpStart = 0, driveLastTime = 0;
+    function startCatchUp(word) {
+        driveShown = null;
+        try {
+            var r = document.createRange();
+            r.setStart(word.start.node, word.start.offset);
+            r.setEnd(word.end.node, word.end.offset);
+            var rect = r.getBoundingClientRect();
+            if (rect && (rect.width || rect.height)) {
+                driveShown = {x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2};
+            }
+        } catch (_) { }
+        driveCatchUpStart = performance.now();
+        driveLastTime = 0;
+    }
+    function chatDriveTo(x, y) {
+        if (!pageDrivenChat || !Number.isFinite(x) || !Number.isFinite(y)) return;
+        driveTarget = {x: x, y: y};
+        if (!driveFrame) driveFrame = requestAnimationFrame(applyChatDrive);
+    }
+    // The finger lifted: the app calls this before ending Chromium's touch.
+    window.__stChatDriveFlush = function () { flushChatDrive(); };
+    // The drag is ending: go straight to the last point now, so it isn't lost.
+    function flushChatDrive() {
+        if (driveFrame) cancelAnimationFrame(driveFrame);
+        driveFrame = 0;
+        driveShown = null;
+        if (driveTarget && pageDrivenChat) applyChatDrive();
+        driveFrame = 0;
+        driveTarget = null;
+        driveLastY = NaN;
+        driveDirection = 1;
+    }
+    function applyChatDrive() {
+        driveFrame = 0;
+        var target = driveTarget;
+        var word = pageDrivenChat;
+        if (!word || !target) return;
+        if (!word.start.node.isConnected || !word.end.node.isConnected) return;
+        var at = target;
+        if (driveShown) {
+            var now = performance.now();
+            var dt = driveLastTime ? Math.min(50, now - driveLastTime) : 16;
+            driveLastTime = now;
+            var a = 1 - Math.exp(-dt / DRIVE_EASE_MS);
+            driveShown.x += (target.x - driveShown.x) * a;
+            driveShown.y += (target.y - driveShown.y) * a;
+            if (Math.abs(target.y - driveShown.y) < 3 && Math.abs(target.x - driveShown.x) < 6 ||
+                now - driveCatchUpStart > DRIVE_CATCH_UP_MAX_MS) {
+                driveShown = null; // arrived: follow the finger directly from now on
+            } else {
+                at = {x: driveShown.x, y: driveShown.y};
+                driveFrame = requestAnimationFrame(applyChatDrive);
+            }
+        }
+        if (Number.isFinite(driveLastY) && Math.abs(at.y - driveLastY) > 0.5) {
+            driveDirection = at.y > driveLastY ? 1 : -1;
+        }
+        driveLastY = at.y;
+        var point = chatTextAt(at.x, at.y, driveDirection);
+        if (!point) return; // nothing selectable near: keep the selection as it is
+        var base, extent;
+        if (positionCmp(point.node, point.offset, word.start.node, word.start.offset) < 0) {
+            base = word.end; extent = point;           // dragged above the word
+        } else if (positionCmp(point.node, point.offset, word.end.node, word.end.offset) > 0) {
+            base = word.start; extent = point;         // dragged below the word
+        } else {
+            base = word.start; extent = word.end;      // still on the word
+        }
+        var s = window.getSelection();
+        if (s.rangeCount === 1 && s.anchorNode === base.node && s.anchorOffset === base.offset &&
+            s.focusNode === extent.node && s.focusOffset === extent.offset) return;
+        try { s.setBaseAndExtent(base.node, base.offset, extent.node, extent.offset); } catch (_) { }
+    }
+    // After a page-driven chat drag Chromium doesn't show its markers: its
+    // own drag never moved the selection, so as far as it knows there's
+    // nothing to show them for. A tap on selected text shows them (and the
+    // Copy menu) without changing the selection, so the app taps once. This
+    // picks the spot: on selected text, near the end that was dragged, on
+    // screen, and not on anything a tap would set off (link, button, image).
+    var TAP_AVOID = 'a, button, img, video, audio, iframe, input, textarea, select, summary, ' +
+        'label, [onclick], [role="button"], .mes_button, .mes_buttons, .extraMesButtons, ' +
+        '.mes_edit_buttons, .swipe_left, .swipe_right, .avatar, .code-copy, .fa-solid, .fa-regular';
+    window.__stChatTapPoint = function () {
+        var s = window.getSelection();
+        if (!hasPageSelection(s) || !inChat(s.anchorNode) || !inChat(s.focusNode) ||
+            !document.caretRangeFromPoint) return '';
+        var range = s.getRangeAt(0);
+        var box = visibleRect(chat);
+        var rects = Array.prototype.slice.call(range.getClientRects());
+        var backward = positionCmp(s.focusNode, s.focusOffset, s.anchorNode, s.anchorOffset) < 0;
+        if (!backward) rects.reverse(); // start looking at the dragged end
+        for (var i = 0; i < rects.length && i < 60; i++) {
+            var r = rects[i];
+            if (r.width < 10 || r.height < 6) continue;
+            var y = (r.top + r.bottom) / 2;
+            if (y < box.top + 8 || y > box.bottom - 8) continue;
+            var left = Math.max(r.left + 3, box.left + 8), right = Math.min(r.right - 3, box.right - 8);
+            if (right - left < 4) continue;
+            var xs = [(left + right) / 2, left + (right - left) * 0.25, left + (right - left) * 0.75];
+            for (var j = 0; j < xs.length; j++) {
+                var el = document.elementFromPoint(xs[j], y);
+                if (!el || !inChat(el) || (el.closest && el.closest(TAP_AVOID))) continue;
+                var caret = document.caretRangeFromPoint(xs[j], y);
+                if (!caret || caret.startContainer.nodeType !== 3 ||
+                    !range.isPointInRange(caret.startContainer, caret.startOffset) ||
+                    positionCmp(caret.startContainer, caret.startOffset,
+                        range.startContainer, range.startOffset) === 0 ||
+                    positionCmp(caret.startContainer, caret.startOffset,
+                        range.endContainer, range.endOffset) === 0) continue;
+                return xs[j].toFixed(1) + ',' + y.toFixed(1);
+            }
+        }
+        return '';
     };
     // Ends only a long-press drag, never a handle drag begun meanwhile.
     // x/y: where the finger was let go (CSS px), on a normal release.
@@ -1304,12 +1541,14 @@
     window.addEventListener('touchstart', function (e) {
         lastTouchStart = performance.now();
         var t = e.touches && e.touches[0];
+        lastTouchY = t ? t.clientY : NaN;
         touchStartX = t ? t.clientX : NaN;
         touchStartY = t ? t.clientY : NaN;
         touchMovedEarly = !!(e.touches && e.touches.length > 1);
     }, {capture:true, passive:true});
     // Movement before the long-press time means a scroll, not a long press.
     window.addEventListener('touchmove', function (e) {
+        if (e.touches && e.touches.length === 1) lastTouchY = e.touches[0].clientY;
         if (touchMovedEarly || performance.now() - lastTouchStart > 350) return;
         var t = e.touches && e.touches[0];
         if (!t || Math.abs(t.clientX - touchStartX) > 12 ||
@@ -1317,8 +1556,21 @@
     }, {capture:true, passive:true});
 
     // Capture: text fields fire selectionchange/select at the field itself.
+    // A selection made in the page while a text box (e.g. the chat box) still
+    // has focus: take the focus off that box, as a browser does. Left
+    // focused, Chromium keeps treating the selection as belonging to a box
+    // being typed in, so its Copy/Paste menu keeps popping up and vanishing
+    // during the drag and the marker's position gets confused.
+    function releaseFieldFocus(s) {
+        var el = document.activeElement;
+        if (!isTextField(el) || !hasPageSelection(s)) return;
+        if (inNode(el, s.anchorNode) || inNode(el, s.focusNode)) return;
+        try { el.blur(); } catch (_) { }
+    }
     document.addEventListener('selectionchange', function () {
         if (hasPageSelection(window.getSelection())) lastSelectionChange = performance.now();
+        releaseFieldFocus(window.getSelection());
+        noteChatFocus(window.getSelection());
         window.__stSelectionAnchorLock.check();
         scheduleConfine();
         updateMirrors();
@@ -1339,6 +1591,23 @@
         report(true);
     }, {passive:true});
     window.addEventListener('pageshow', function () { report(true); }, {passive:true});
+    // The chat (or the panel being selected in) changing size during a
+    // selection, e.g. while the keyboard slides away: re-measure, so the
+    // markers are held to the area as it is now, not as it was.
+    if (window.ResizeObserver) {
+        var resizeQueued = false;
+        var resizeWatcher = new ResizeObserver(function () {
+            if (resizeQueued) return;
+            resizeQueued = true;
+            requestAnimationFrame(function () {
+                resizeQueued = false;
+                if (activeRegion || hasPageSelection(window.getSelection())) report(true);
+            });
+        });
+        if (chat) resizeWatcher.observe(chat);
+        var shellForResize = document.getElementById('sheld');
+        if (shellForResize) resizeWatcher.observe(shellForResize);
+    }
     report(true);
-    return 'native-popup-handle-bridge-v26';
+    return 'native-popup-handle-bridge-v29';
 })();
