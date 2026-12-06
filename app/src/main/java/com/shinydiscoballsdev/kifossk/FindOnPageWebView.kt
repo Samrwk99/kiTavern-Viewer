@@ -95,6 +95,7 @@ internal class FindOnPageWebView(context: Context) : WebView(context) {
 
         override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
             val changed = original.onPrepareActionMode(mode, menu)
+            keepHidden(mode)
             // Some Chromium versions rebuild the menu during invalidation.
             return addFindItem(menu) || changed
         }
@@ -129,6 +130,17 @@ internal class FindOnPageWebView(context: Context) : WebView(context) {
             } else {
                 super.onGetContentRect(mode, view, outRect)
             }
+            // Asked where to put the toolbar, i.e. it's about to be shown or
+            // moved: during a hold-and-drag, hide it before it's drawn. (Hiding
+            // only after onCreateActionMode, a frame later, let a toolbar that
+            // Chromium kept re-creating flash on screen at the start of a drag.)
+            keepHidden(mode)
+        }
+
+        private fun keepHidden(mode: ActionMode) {
+            if (!menuHeld) return
+            lastHideAt = SystemClock.uptimeMillis()
+            hideFloating(mode, 2_500L)
         }
     }
 }

@@ -90,6 +90,18 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     private var lpHeldMove: MotionEvent? = null
     private var lpHoldStartedAt = 0L
     private var lpCatchUpMove: MotionEvent? = null
+    // The latest move of this touch (a copy), and whether the finger moved
+    // before a long press could have fired (then it's a scroll, not a long press).
+    private var lpLastMove: MotionEvent? = null
+    private var lpMovedEarly = false
+    // This touch has already waited once for the keyboard: never again (a
+    // keyboard that doesn't close must not keep holding the drag back).
+    private var lpKeyboardWaited = false
+    // The keyboard was up when this touch began.
+    private var lpKeyboardAtDown = false
+    private var lpDownX = 0f
+    private var lpDownY = 0f
+    private val touchSlopPx by lazy { ViewConfiguration.get(webView.context).scaledTouchSlop.toFloat() }
     private val lpKeyboardCheck = Runnable { lpResumeAfterKeyboard() }
     @Volatile private var regionIsChat = true
     // Speed profile of the drag in progress: #chat (fast, accelerating) or a
@@ -922,14 +934,20 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         // those, nothing is moving yet, so Chromium keeps getting the moves.
         val reported = lastSelectionReportMs > lpDownTime
         val keyboardClosedNow = keyboardChangedAt > lpDownTime && !keyboardShown
-        val longPressed = elapsed >= 250L && (reported || keyboardClosedNow)
+        // Held still for a full long-press time with the keyboard still up:
+        // the long press is about to select text and close the keyboard. Wait
+        // now, so the drag never starts while the keyboard is still there
+        // (Chromium drops a drag that's under way when the keyboard closes).
+        val stillLongPress = keyboardShown && !lpMovedEarly &&
+            elapsed >= ViewConfiguration.getLongPressTimeout()
+        val longPressed = elapsed >= 250L && (reported || keyboardClosedNow || stillLongPress)
         // Once the report is in, only a page selection in the chat waits.
         if (!longPressed || (reported && (!hasRegionSelection || !regionIsChat))) {
             clearHeldMove()
             return false
         }
         if (lpHeldMove == null) {
-            if (!keyboardSettling()) return false
+            if (lpKeyboardWaited || !keyboardSettling()) return false
             lpHoldStartedAt = now
         }
         if (keyboardSettling() && now - lpHoldStartedAt < KEYBOARD_MAX_WAIT_MS) {
@@ -960,6 +978,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         }
         lpHeldMove = null
         lpHoldStartedAt = 0L
+        lpKeyboardWaited = true
         lpCatchUpMove?.recycle()
         lpCatchUpMove = MotionEvent.obtain(held)
         lpMaybeBegin(held)
@@ -987,6 +1006,13 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                     LongPressState.IDLE else LongPressState.NATIVE
                 lpDownTime = event.downTime
                 lpNoReportChecked = false
+                lpMovedEarly = false
+                lpKeyboardWaited = false
+                lpKeyboardAtDown = keyboardShown
+                lpDownX = event.rawX
+                lpDownY = event.rawY
+                lpLastMove?.recycle()
+                lpLastMove = null
                 lpPointerId = event.getPointerId(0)
                 lpDeviceId = event.deviceId
                 lpSource = event.source
@@ -1013,6 +1039,13 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                     LongPressState.IDLE -> {
                         lpRawX = event.rawX
                         lpRawY = event.rawY
+                        lpLastMove?.recycle()
+                        lpLastMove = MotionEvent.obtain(event)
+                        if (!lpMovedEarly &&
+                            event.eventTime - lpDownTime < ViewConfiguration.getLongPressTimeout() &&
+                            (abs(event.rawX - lpDownX) > touchSlopPx || abs(event.rawY - lpDownY) > touchSlopPx)) {
+                            lpMovedEarly = true
+                        }
                         if (lpWaitForKeyboard(event)) return true
                         lpChromiumX = event.rawX
                         lpChromiumY = event.rawY
@@ -1069,9 +1102,12 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         if (!reported) lpNoReportChecked = true
         lpState = LongPressState.CHECKING
         val generation = lpGeneration
+        // The keyboard was up during this touch: a chat drag is then driven by
+        // the page, not by Chromium (whose own drag the keyboard closing upsets).
+        val drive = lpKeyboardAtDown || keyboardChangedAt > lpDownTime
         try {
             webView.evaluateJavascript(
-                "window.__stLongPressDragBegin ? window.__stLongPressDragBegin() : 'none';"
+                "window.__stLongPressDragBegin ? window.__stLongPressDragBegin($drive) : 'none';"
             ) { response ->
                 val kind = response?.trim()?.removeSurrounding("\"")
                 val base = kind?.substringBefore(':')
@@ -1093,10 +1129,26 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                     lpState = if (reported) LongPressState.NATIVE else LongPressState.IDLE
                     return@evaluateJavascript
                 }
+                // The keyboard is still up: it's about to close (the long press
+                // took the focus off the chat box), and a drag under way when it
+                // does gets dropped by Chromium. Wait for it, then start.
+                if (base == "chat" && keyboardShown && lpHeldMove == null && !lpKeyboardWaited) {
+                    val last = lpLastMove
+                    if (last != null) {
+                        lpState = LongPressState.IDLE
+                        lpHeldMove = MotionEvent.obtain(last)
+                        lpHoldStartedAt = SystemClock.uptimeMillis()
+                        holdSelectionMenu(true)
+                        webView.removeCallbacks(lpKeyboardCheck)
+                        webView.postDelayed(lpKeyboardCheck, 40L)
+                        return@evaluateJavascript
+                    }
+                }
                 dragIsChat = base == "chat"
                 dragChromiumSpeed = base == "popup" || kind?.endsWith(":popup") == true
                 // A drag from a dropdown's text: the page drives it (see above).
-                lpPageDriven = base == "dropdown"
+                // ...and a chat drag the page drives (the keyboard was up).
+                lpPageDriven = base == "dropdown" || kind == "chat:drive"
                 // Chromium extends from (about) the finger itself.
                 fingerOffsetX = 0f
                 fingerOffsetY = 0f
@@ -1108,7 +1160,8 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 lpFedX = lpRawX
                 lpFedY = lpRawY
                 lpState = LongPressState.ASSIST
-                // Take the selection out of the dropdown right away.
+                // Take the selection out of the dropdown (or, in the chat, to
+                // the finger) right away.
                 if (lpPageDriven) lpDriveSelection(clampAndVelocity(lpRawX, lpRawY))
                 // Begun after waiting for the keyboard: catch the selection
                 // up to where the finger is now.
@@ -1157,6 +1210,70 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         forwardToWebView(MotionEvent.ACTION_MOVE, lpFedX, lpFedY, event.eventTime)
     }
 
+    /**
+     * After a chat drag the page drove, Chromium doesn't show its markers (or
+     * the Copy menu): its own drag never moved the selection. A tap on the
+     * selected text makes it show both without changing the selection, which
+     * is what the user had to do by hand. So the app taps once, on a safe spot
+     * the page picks, unless the markers came up by themselves (a tap would
+     * then clear the selection instead).
+     */
+    private fun showMarkersAfterDrive() {
+        val generation = lpGeneration
+        webView.postDelayed({
+            if (closed || !pageReady || dragging || generation != lpGeneration) return@postDelayed
+            if (handlesShowing()) return@postDelayed
+            try {
+                webView.evaluateJavascript(
+                    "window.__stChatTapPoint ? window.__stChatTapPoint() : '';"
+                ) { response ->
+                    val parts = response?.trim()?.removeSurrounding("\"")?.split(',')
+                    val x = parts?.getOrNull(0)?.toFloatOrNull()
+                    val y = parts?.getOrNull(1)?.toFloatOrNull()
+                    if (x == null || y == null || closed || !pageReady || dragging ||
+                        generation != lpGeneration || handlesShowing()) return@evaluateJavascript
+                    tapAtCss(x, y)
+                    requestScanBurst()
+                }
+            } catch (_: RuntimeException) { }
+        }, 160L)
+    }
+
+    private fun handlesShowing(): Boolean {
+        scanForHandles()
+        return hooked.any { it.isAttachedToWindow && it.isShown && it.alpha > 0.05f }
+    }
+
+    // A quick tap (down, then up 40 ms later) at a CSS point, straight to Chromium.
+    private fun tapAtCss(cssX: Float, cssY: Float) {
+        webView.getLocationOnScreen(screenLocation)
+        val screenX = screenLocation[0] + cssX * webView.width / viewportWidthCss.coerceAtLeast(1f)
+        val screenY = screenLocation[1] + cssY * webView.height / viewportHeightCss.coerceAtLeast(1f)
+        val downTime = SystemClock.uptimeMillis()
+        for ((action, time) in listOf(MotionEvent.ACTION_DOWN to downTime,
+                MotionEvent.ACTION_UP to downTime + 40L)) {
+            val properties = MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+            val coords = MotionEvent.PointerCoords().apply {
+                x = screenX
+                y = screenY
+                pressure = 1f
+                size = 1f
+            }
+            val event = MotionEvent.obtain(downTime, time, action, 1,
+                arrayOf(properties), arrayOf(coords), 0, 0, 1f, 1f, lpDeviceId, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0)
+            event.offsetLocation(-screenLocation[0].toFloat(), -screenLocation[1].toFloat())
+            try {
+                webView.onTouchEvent(event)
+            } finally {
+                event.recycle()
+            }
+        }
+    }
+
     private fun lpDriveSelection(feed: Feed) {
         lpFedX = feed.x
         lpFedY = feed.y
@@ -1170,15 +1287,31 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
 
     private fun lpRelease(event: MotionEvent) {
         lpStopFrames()
+        val release = PendingRelease(event.actionMasked, event.eventTime)
         if (lpPageDriven) {
-            // Chromium only gets the end of its touch, where it last saw the
-            // finger: it ends its drag and shows the markers on the page's
-            // selection, without moving it.
-            forwardToWebView(event.actionMasked, lpChromiumX, lpChromiumY, event.eventTime)
-            if (event.actionMasked == MotionEvent.ACTION_UP) lpEnd(lpFedX, lpFedY) else lpEnd()
+            if (dragIsChat && event.actionMasked == MotionEvent.ACTION_UP) {
+                // The page may still be sweeping the selection's end toward
+                // the finger: have it put the end at the finger first, and only
+                // then end Chromium's touch. Ending the touch first left just
+                // the pressed word selected when the finger lifted mid-sweep.
+                lpPendingRelease = release
+                val generation = lpGeneration
+                try {
+                    webView.evaluateJavascript(
+                        "window.__stChatDriveFlush && window.__stChatDriveFlush();"
+                    ) { _ ->
+                        if (generation == lpGeneration && lpPendingRelease === release) {
+                            lpFinishDriven(release)
+                        }
+                    }
+                } catch (_: RuntimeException) {
+                    lpFinishDriven(release)
+                }
+                return
+            }
+            lpFinishDriven(release)
             return
         }
-        val release = PendingRelease(event.actionMasked, event.eventTime)
         if (lpPendingSteps > 0) {
             // Same rule as handles: Chromium must see the final position
             // only after the last queued scroll step has been applied.
@@ -1195,8 +1328,22 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         }
     }
 
+    // Page-driven drags: Chromium only gets the end of its touch, where it
+    // last saw the finger: it ends its drag without moving the selection.
+    private fun lpFinishDriven(release: PendingRelease) {
+        if (lpState != LongPressState.ASSIST) return
+        val chatDrive = dragIsChat
+        forwardToWebView(release.action, lpChromiumX, lpChromiumY, release.eventTime)
+        if (release.action == MotionEvent.ACTION_UP) lpEnd(lpFedX, lpFedY) else lpEnd()
+        if (chatDrive && release.action == MotionEvent.ACTION_UP) showMarkersAfterDrive()
+    }
+
     private fun lpFinish(release: PendingRelease) {
         if (lpState != LongPressState.ASSIST) return
+        if (lpPageDriven) {
+            lpFinishDriven(release)
+            return
+        }
         if (release.action == MotionEvent.ACTION_UP && lpScrolled) {
             val last = clampAndVelocity(lpRawX, lpRawY)
             lpFedX = last.x
@@ -1313,7 +1460,10 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                         if (generation == lpGeneration) {
                             lpPendingSteps = (lpPendingSteps - 1).coerceAtLeast(0)
                             val release = lpPendingRelease
-                            if (lpPendingSteps == 0 && release != null) lpFinish(release)
+                            // (A page-driven release waits for its own flush instead.)
+                            if (lpPendingSteps == 0 && release != null && !lpPageDriven) {
+                                lpFinish(release)
+                            }
                         }
                     }
                 } catch (error: RuntimeException) {
