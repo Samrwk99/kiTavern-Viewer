@@ -262,6 +262,16 @@
         reportRegion = region;
         var geometry = region || chat;
         var r = visibleRect(geometry);
+        // A marker held in a box that's already at its end (top or bottom):
+        // let the native side take the marker a little past that edge, or a
+        // push toward it could never be seen (the marker would stay pinned
+        // inside the box) and the marker could never be let out.
+        if (mirrorHold && mirrorHold.release && geometry === mirrorHold.mirror) {
+            var outer = visibleRect(mirrorHold.panel && mirrorHold.panel.isConnected ?
+                mirrorHold.panel : (mirrorRegion || chat));
+            if (mirrorAtBottom(mirrorHold)) r.bottom = Math.max(r.bottom, Math.min(r.bottom + 48, outer.bottom));
+            if (geometry.scrollTop <= 0.5) r.top = Math.min(r.top, Math.max(r.top - 48, outer.top));
+        }
         // Convert CSS viewport positions into Android WebView coordinates on
         // the native side using innerWidth/innerHeight (not fixed dp scales).
         window.STSelectionBridge.onSelectionStateChanged(
@@ -847,7 +857,7 @@
                     lastPointX = x; lastPointY = y - 12;
                     activeRegion = heldIn;
                     mirrorHold = {mirror: heldIn, panel: region, release: !bothIn,
-                        lastY: y - 12, upTravel: 0, downTravel: 0,
+                        lastY: NaN, upTravel: 0, downTravel: 0,
                         scrolledUp: false, scrolledDown: false};
                     setHandleDragging(true);
                     return role + ':field';
@@ -909,10 +919,34 @@
         for (var i = 0; i < mirrors.length; i++) if (mirrors[i].field === field) return true;
         return false;
     }
+    // The grey hint text of an empty box, drawn in its copy without being
+    // text: it can't be selected or copied.
+    function ensureMirrorStyle() {
+        if (document.getElementById('__ktFieldMirrorStyle')) return;
+        var style = document.createElement('style');
+        style.id = '__ktFieldMirrorStyle';
+        style.textContent = '.__ktFieldMirror[data-kt-hint]:empty::before{' +
+            'content:attr(data-kt-hint);color:var(--kt-hint-colour,rgba(128,128,128,.7));' +
+            '-webkit-text-fill-color:var(--kt-hint-colour,rgba(128,128,128,.7));' +
+            'pointer-events:none;-webkit-user-select:none;user-select:none}';
+        (document.head || document.documentElement).appendChild(style);
+    }
+    function fadedColour(colour) {
+        var m = /rgba?\(([^)]+)\)/.exec(colour || '');
+        if (!m) return '';
+        var parts = m[1].split(',').map(function (v) { return parseFloat(v); });
+        var alpha = parts.length > 3 && Number.isFinite(parts[3]) ? parts[3] : 1;
+        return 'rgba(' + parts[0] + ',' + parts[1] + ',' + parts[2] + ',' + (alpha * 0.5) + ')';
+    }
     function mirrorable(field, region) {
-        if (!isTextField(field) || /^(password|number)$/i.test(field.type || '')) return false;
+        // Number boxes (e.g. the slider value boxes) are copied too; password
+        // boxes never are.
+        if (!isTextField(field) || /^password$/i.test(field.type || '')) return false;
         if (field.id === 'send_textarea' || field === document.activeElement) return false;
-        if (!field.value || !field.parentNode || !inNode(region, field)) return false;
+        // Empty boxes are copied too (showing their grey hint text, which can't
+        // be selected): letting go in one then just ends the selection there,
+        // with nothing for the app to adjust.
+        if (!field.parentNode || !inNode(region, field)) return false;
         if (field.closest('#chat')) return false;
         var r = field.getBoundingClientRect();
         return r.width > 0 && r.height > 0 && getComputedStyle(field).visibility !== 'hidden';
@@ -954,6 +988,16 @@
         }
         // One text node: an offset in it is the same index in the box's value.
         div.textContent = field.value;
+        if (!field.value) {
+            ensureMirrorStyle();
+            div.setAttribute('data-kt-hint', field.placeholder || '');
+            var hint = '';
+            try { hint = getComputedStyle(field, '::placeholder').color; } catch (_) { }
+            // Some WebViews report the box's own text colour for its hint:
+            // then draw the hint as a faded version of that colour instead.
+            if (!hint || hint === cs.color) hint = fadedColour(cs.color);
+            if (hint) st.setProperty('--kt-hint-colour', hint);
+        }
         field.parentNode.insertBefore(div, field.nextSibling);
         // Same text width as the box, whatever scroll bar either one has.
         var widthDiff = div.clientWidth - field.clientWidth;
@@ -985,10 +1029,10 @@
     }
     function mirrorFieldsIn(region) {
         if (!PARTIAL_FIELD_MIRRORS || !region || region === chat || mirrorRegion === region) return;
-        if (mirrors.length) restoreMirrors();
+        if (mirrors.length) restoreMirrors('new panel');
         var fields = region.querySelectorAll('textarea, input');
         var picked = [];
-        for (var i = 0; i < fields.length && picked.length < 40; i++) {
+        for (var i = 0; i < fields.length && picked.length < 80; i++) {
             if (mirrorable(fields[i], region)) picked.push(fields[i]);
         }
         if (!picked.length) return;
@@ -1003,7 +1047,8 @@
         for (var k = 0; k < mirrors.length; k++) mirrors[k].field.style.visibility = 'hidden';
         mirrorCheckTimer = setInterval(checkMirrors, 400);
     }
-    function restoreMirrors() {
+    // reason: why the copies are going (only to make the calls readable).
+    function restoreMirrors(reason) {
         clearTimeout(mirrorRestoreTimer);
         mirrorRestoreTimer = 0;
         clearInterval(mirrorCheckTimer);
@@ -1028,11 +1073,14 @@
     // The box changed, left the page or was focused by SillyTavern meanwhile:
     // put the real boxes back straight away.
     function checkMirrors() {
-        if (!mirrors.length || !mirrorRegion || !mirrorRegion.isConnected) return restoreMirrors();
+        if (!mirrors.length || !mirrorRegion || !mirrorRegion.isConnected) return restoreMirrors('panel gone');
         for (var i = 0; i < mirrors.length; i++) {
             var m = mirrors[i];
             if (!m.field.isConnected || !m.mirror.isConnected || m.field.value !== m.value ||
-                m.field === document.activeElement) return restoreMirrors();
+                m.field === document.activeElement) {
+                return restoreMirrors(!m.field.isConnected ? 'box gone' : m.field.value !== m.value ?
+                    'box text changed' : m.field === document.activeElement ? 'box focused' : 'copy gone');
+            }
         }
     }
     // Tapping a copy: the real box, with the cursor where it was tapped.
@@ -1043,13 +1091,14 @@
         }
         if (!m || hasPageSelection(window.getSelection())) return;
         var offset = m.field.value.length;
+        if (!m.field.value) offset = 0;
         var caret = document.caretRangeFromPoint && document.caretRangeFromPoint(e.clientX, e.clientY);
         if (caret && m.mirror.contains(caret.startContainer)) offset = caret.startOffset;
         var field = m.field;
-        restoreMirrors();
+        restoreMirrors('tap on copy');
         try {
             field.focus();
-            field.setSelectionRange(offset, offset);
+            if (supportsSelectionRange(field)) field.setSelectionRange(offset, offset);
         } catch (_) { }
     }
     // A marker picked up inside a copy is held there (begin() makes the copy
@@ -1104,7 +1153,9 @@
         var r = visibleRect(m);
         // How far the drag has recently gone up or down: a turn the other way
         // (more than finger wobble) starts the count again.
-        var dy = afterScroll ? 0 : y - hold.lastY;
+        // The first point after grabbing only sets where it started: the
+        // native side may have pulled the marker's tip into the box.
+        var dy = afterScroll || !Number.isFinite(hold.lastY) ? 0 : y - hold.lastY;
         if (!afterScroll) hold.lastY = y;
         if (dy > 0) {
             hold.downTravel += dy;
@@ -1141,6 +1192,10 @@
     // selection into the real box at the same spot (Cut and Paste then work,
     // and both markers stay in the box like any selection made inside it).
     var CONVERT_TO_REAL_BOX = true;
+    function supportsSelectionRange(field) {
+        return field.tagName === 'TEXTAREA' ||
+            /^(text|search|url|tel|password)?$/i.test(field.type || '');
+    }
     function selectionIntoRealBox() {
         if (!CONVERT_TO_REAL_BOX || activeRegion || nativeHandleActive) return;
         var s = window.getSelection();
@@ -1150,6 +1205,10 @@
         var entry = null;
         for (var i = 0; i < mirrors.length; i++) if (mirrors[i].mirror === m) entry = mirrors[i];
         if (!entry || entry.field.value !== entry.value) return;
+        // Number boxes can't have part of their text selected by code: keep
+        // the selection in the copy (both markers stay in the box; Copy and
+        // Share work, Cut and Paste don't).
+        if (!supportsSelectionRange(entry.field)) return;
         var r = s.getRangeAt(0);
         var length = entry.field.value.length;
         function offsetOf(node, offset) {
@@ -1161,7 +1220,7 @@
         var backward = positionCmp(s.focusNode, s.focusOffset, s.anchorNode, s.anchorOffset) < 0;
         var scrollTop = m.scrollTop, scrollLeft = m.scrollLeft;
         var field = entry.field;
-        restoreMirrors();
+        restoreMirrors('into real box');
         try {
             field.focus({preventScroll: true});
             field.setSelectionRange(startOffset, endOffset, backward ? 'backward' : 'forward');
@@ -1187,12 +1246,12 @@
                 (inNode(mirrorRegion, s.anchorNode) || inNode(mirrorRegion, s.focusNode))) return;
             var region = selectionRegion(s);
             if (region && region !== chat) mirrorFieldsIn(region);
-            else if (region === chat && mirrors.length) restoreMirrors();
+            else if (region === chat && mirrors.length) restoreMirrors('moved to chat');
         } else if (mirrors.length && !mirrorRestoreTimer) {
             mirrorRestoreTimer = setTimeout(function () {
                 mirrorRestoreTimer = 0;
                 if (!hasPageSelection(window.getSelection()) && !nativeHandleActive &&
-                    !activeRegion) restoreMirrors();
+                    !activeRegion) restoreMirrors('selection cleared');
             }, 200);
         }
     }
@@ -1281,5 +1340,5 @@
     }, {passive:true});
     window.addEventListener('pageshow', function () { report(true); }, {passive:true});
     report(true);
-    return 'native-popup-handle-bridge-v22';
+    return 'native-popup-handle-bridge-v26';
 })();
