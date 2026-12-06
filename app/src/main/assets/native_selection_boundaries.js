@@ -85,6 +85,9 @@
         var shell = document.getElementById('sheld');
         for (; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
             if (n.isContentEditable || n === shell) return null;
+            // A text box's stand-in copy is never a region of its own here:
+            // the panel around it stays the region.
+            if (n.classList && n.classList.contains('__ktFieldMirror')) continue;
             if (scrollsY(n)) return n;
         }
         return null;
@@ -283,28 +286,99 @@
         return el.tagName === 'INPUT' &&
             /^(text|search|url|email|password|number|tel)?$/i.test(el.type || '');
     }
+    // The text field the drag was let go over. Not only the element right
+    // under the point: something drawn on top of the field (its expand icon,
+    // a wrapper) can be hit instead, and the reported point sits a little off
+    // the text line (above a handle, below the finger), which can fall just
+    // outside a short field. So also accept the field whose box, widened by
+    // a small margin, holds the point (the nearest, if several do).
+    function fieldNear(region, x, y) {
+        var hit = document.elementFromPoint(x, y);
+        // Let go over (or just beside) a text box's copy: the selection's end
+        // is in its text, wherever Chromium put it. Never reach past the copy
+        // to another box nearby (an empty one, the one being typed in, ...),
+        // which used to happen when the finger was between two lines.
+        if (hit && hit.closest && hit.closest('.__ktFieldMirror')) return null;
+        for (var mi = 0; mi < mirrors.length; mi++) {
+            var mr = mirrors[mi].mirror.getBoundingClientRect();
+            if (x >= mr.left - 16 && x <= mr.right + 16 &&
+                y >= mr.top - 16 && y <= mr.bottom + 16) return null;
+        }
+        var direct = hit && hit.closest ? hit.closest('textarea, input') : null;
+        if (isTextField(direct) && inNode(region, direct) && !mirrored(direct)) return direct;
+        // Let go over ordinary text (e.g. the field's title just above it):
+        // the selection really ends there, so leave it.
+        if (document.caretRangeFromPoint) {
+            var caret = document.caretRangeFromPoint(x, y);
+            var node = caret && caret.startContainer;
+            if (node && node.nodeType === 3 && /\S/.test(node.nodeValue)) {
+                var textRange = document.createRange();
+                textRange.selectNodeContents(node);
+                var rects = textRange.getClientRects();
+                for (var k = 0; k < rects.length; k++) {
+                    var tr = rects[k];
+                    if (x >= tr.left && x <= tr.right && y >= tr.top && y <= tr.bottom) return null;
+                }
+            }
+        }
+        var margin = 16, best = null, bestDistance = Infinity;
+        var fields = region.querySelectorAll ? region.querySelectorAll('textarea, input') : [];
+        for (var i = 0; i < fields.length; i++) {
+            var f = fields[i];
+            if (!isTextField(f) || mirrored(f)) continue;
+            var r = f.getBoundingClientRect();
+            if (!r.width || !r.height) continue;
+            if (x < r.left - margin || x > r.right + margin ||
+                y < r.top - margin || y > r.bottom + margin) continue;
+            var dx = x < r.left ? r.left - x : (x > r.right ? x - r.right : 0);
+            var dy = y < r.top ? r.top - y : (y > r.bottom ? y - r.bottom : 0);
+            var distance = dx + dy;
+            if (distance < bestDistance) { best = f; bestDistance = distance; }
+        }
+        return best;
+    }
+    // A selection point parked right next to the field (where Chromium puts
+    // an end that was dragged into it): just before or after the field node.
+    function besideField(field, node, offset) {
+        if (!node || !field.parentNode) return false;
+        var parent = field.parentNode;
+        var index = Array.prototype.indexOf.call(parent.childNodes, field);
+        var before = positionCmp(node, offset, parent, index);
+        var after = positionCmp(node, offset, parent, index + 1);
+        if (before === 0 || after === 0) return true;
+        // Or at the edge of the text next to it (where fixFieldBoundaries
+        // moves such an end).
+        if (node.nodeType !== 3) return false;
+        var prev = textBeside(field, false), next = textBeside(field, true);
+        return !!((prev && prev.node === node && prev.offset === offset) ||
+                  (next && next.node === node && next.offset === offset));
+    }
     function includeFieldAt(region, ended) {
         if (!region || !region.isConnected || !Number.isFinite(ended.x) ||
             !Number.isFinite(ended.y)) return;
-        var hit = document.elementFromPoint(ended.x, ended.y);
-        var field = hit && hit.closest ? hit.closest('textarea, input') : null;
-        if (!isTextField(field) || field === region || !inNode(region, field) ||
-            !field.parentNode) return;
+        var field = fieldNear(region, ended.x, ended.y);
+        if (!field || field === region || !field.parentNode) return;
         var s = window.getSelection();
         if (!s) return;
-        if (!hasPageSelection(s) && activeFieldSelection()) return;
+        var fixedKnown = !!(ended.node && ended.node.isConnected &&
+            ended.node !== field && !field.contains(ended.node));
+        // A drag that began outside the field: any selection left inside the
+        // field is an old one, not this drag's.
+        if (!fixedKnown && !ended.word && !hasPageSelection(s) && activeFieldSelection()) return;
         if (hasPageSelection(s) && s.containsNode(field, false)) return;
         var parent = field.parentNode;
         var index = Array.prototype.indexOf.call(parent.childNodes, field);
-        // The end that did not move: Chromium keeps it as the anchor while a
-        // selection exists; if it dropped the selection, use the fixed end
-        // captured when the drag began (or, for hold-and-drag, the side of
-        // the long-pressed word away from the field).
+        // The end that did not move. Prefer the fixed end captured when the
+        // drag began: after a drag upwards into the field, Chromium's anchor
+        // can be the end that moved (parked beside the field), which would
+        // leave the field out again. Otherwise Chromium's anchor, or, for
+        // hold-and-drag, the side of the long-pressed word away from the field.
         var base = null;
-        if (hasPageSelection(s) && !inNode(field, s.anchorNode)) {
-            base = {node: s.anchorNode, offset: s.anchorOffset};
-        } else if (ended.node && ended.node.isConnected) {
+        if (fixedKnown) {
             base = {node: ended.node, offset: ended.offset};
+        } else if (hasPageSelection(s) && !inNode(field, s.anchorNode) &&
+                   !besideField(field, s.anchorNode, s.anchorOffset)) {
+            base = {node: s.anchorNode, offset: s.anchorOffset};
         } else if (ended.word && ended.word.start.node.isConnected) {
             var fieldAfter = positionCmp(ended.word.start.node, ended.word.start.offset,
                 parent, index);
@@ -321,6 +395,12 @@
     // endX/endY: where the drag was let go (CSS px), when the caller knows it.
     function setHandleDragging(isDragging, endX, endY) {
         subpixelRemainder = 0;
+        if (!isDragging) {
+            stopMirrorEdgeScroll();
+            mirrorHold = null;
+            // Both markers ended up in one box: hand the selection to the box.
+            setTimeout(selectionIntoRealBox, 320);
+        }
         var endedRegion = activeRegion;
         var ended = null;
         if (!isDragging && window.__stSelectionAnchorLock) {
@@ -342,6 +422,7 @@
             if (endedRegion && ended) {
                 setTimeout(function () { includeFieldAt(endedRegion, ended); }, 80);
                 setTimeout(function () { includeFieldAt(endedRegion, ended); }, 240);
+                setTimeout(function () { includeFieldAt(endedRegion, ended); }, 450);
             }
             setTimeout(confineChatSelection, 90);
             setTimeout(confineChatSelection, 260);
@@ -364,7 +445,22 @@
         var step = Math.trunc(subpixelRemainder);
         if (step) {
             subpixelRemainder -= step;
+            var heldBox = mirrorHold && activeRegion === mirrorHold.mirror ? mirrorHold : null;
+            var scrollBefore = activeRegion.scrollTop;
             activeRegion.scrollTop += step;
+            if (heldBox) {
+                // The box is being scrolled by dragging toward its edge.
+                if (activeRegion.scrollTop > scrollBefore) {
+                    heldBox.scrolledDown = true;
+                    heldBox.scrolledUp = false;
+                } else if (activeRegion.scrollTop < scrollBefore) {
+                    heldBox.scrolledUp = true;
+                    heldBox.scrolledDown = false;
+                }
+                // It may have just reached its end: no more scroll steps
+                // come after that, so check for letting the marker out now.
+                mirrorPoint(pointX, pointY, true);
+            }
             // New text has scrolled under the finger: extend to it.
             if (pageDrivenDropdown) window.__stDropdownDragTo(pointX, pointY);
         }
@@ -487,6 +583,8 @@
             n = meaningful(n, forward);
             if (!n || n.nodeType !== 1) return null;
             if (n.matches(FIELD_SELECTOR)) {
+                // A box with a copy over it: its text is selectable in the copy.
+                if (mirrored(n)) return null;
                 return n.getBoundingClientRect().height > 0 ? n : null;
             }
             if (n.matches(MEDIA_SELECTOR)) {
@@ -706,11 +804,47 @@
                     Number.isFinite(x)) {
                     upperDistance = Math.abs(a.left - x);
                     lowerDistance = Math.abs(b.right - x);
+                } else if (!forChat && mirrors.length && Number.isFinite(x)) {
+                    // With box copies about, ends can sit on different lines
+                    // but close together: use the straight-line distance to
+                    // each marker's tip (x as well as y).
+                    upperDistance = Math.hypot(a.left - x, a.bottom - y);
+                    lowerDistance = Math.hypot(b.right - x, b.bottom - y);
                 }
                 role = upperDistance <= lowerDistance ? 'upper' : 'lower';
-                var region = selectionRegion(sel,
-                    role === 'upper' ? r.startContainer : r.endContainer);
+                // A near-tie, with the marker grabbed over a box's copy that has
+                // exactly one end in it: that end is the one being moved.
+                var grabbedIn = Math.abs(upperDistance - lowerDistance) < 20 ? mirrorAtPoint(x, y) : null;
+                if (grabbedIn) {
+                    var startIn = endpointMirror(r.startContainer, r.startOffset) === grabbedIn;
+                    var endIn = endpointMirror(r.endContainer, r.endOffset) === grabbedIn;
+                    if (startIn !== endIn) role = startIn ? 'upper' : 'lower';
+                }
+                var movingNode = role === 'upper' ? r.startContainer : r.endContainer;
+                var movingOffset = role === 'upper' ? r.startOffset : r.endOffset;
+                var region = selectionRegion(sel, movingNode);
                 if (!region) { role = null; return 'outside'; }
+                // A marker picked up inside a text box's copy stays in the box:
+                // the box scrolls at its edges (Chromium's speed, as in a real
+                // box). With the other marker outside, it comes out only once
+                // the box has scrolled to its start or end (see mirrorPoint);
+                // with both inside it never does. A box whose text all fits
+                // doesn't hold it at all, unless both markers are in it.
+                var heldIn = endpointMirror(movingNode, movingOffset);
+                var fixedIn = role === 'upper' ? endpointMirror(r.endContainer, r.endOffset)
+                    : endpointMirror(r.startContainer, r.startOffset);
+                var bothIn = !!heldIn && heldIn === fixedIn;
+                if (heldIn && (bothIn || heldIn.scrollHeight > heldIn.clientHeight + 1)) {
+                    lockedNode = role === 'upper' ? r.endContainer : r.startContainer;
+                    lockedOffset = role === 'upper' ? r.endOffset : r.startOffset;
+                    lastPointX = x; lastPointY = y - 12;
+                    activeRegion = heldIn;
+                    mirrorHold = {mirror: heldIn, panel: region, release: !bothIn,
+                        lastY: y - 12, upTravel: 0, downTravel: 0,
+                        scrolledUp: false, scrolledDown: false};
+                    setHandleDragging(true);
+                    return role + ':field';
+                }
                 lockedNode = role === 'upper' ? r.endContainer : r.startContainer;
                 lockedOffset = role === 'upper' ? r.endOffset : r.startOffset;
                 lastPointX = x; lastPointY = y - 12; // Caret is above the handle tip.
@@ -721,6 +855,7 @@
             },
             point: function (x, y) {
                 trackDropdownPoint(x, y);
+                mirrorPoint(x, y);
                 if (!role) return;
                 if (Number.isFinite(x)) lastPointX = x;
                 if (Number.isFinite(y)) lastPointY = y;
@@ -734,6 +869,321 @@
             end: stop
         };
     })();
+    // ---- Partial selection into text boxes -------------------------------
+    // Chromium never lets a selection that starts in page text end partway
+    // through a text box (textarea/input): it snaps that end to the box's edge.
+    // So when a selection starts in page text in a panel or popup, each text
+    // box there with text gets a read-only stand-in: a copy of its text in a
+    // div drawn exactly over it (same font, size, line breaks and scroll). The
+    // real box stays in place, invisible, keeping its space, so nothing moves
+    // and SillyTavern still has its box; the copy is never written back. A
+    // selection can then end anywhere in the copy, in either direction, and
+    // the markers, Copy and Share work as for any page text. The real boxes
+    // return as soon as the selection ends; tapping a copy puts the cursor
+    // there in the real box. Selections that start inside a box are untouched.
+    // Set to false to switch all of this off (whole-box behaviour as before).
+    var PARTIAL_FIELD_MIRRORS = true;
+    var mirrors = [];          // {field, mirror, visibility, value}
+    var mirrorRegion = null;
+    var mirrorRestoreTimer = 0, mirrorCheckTimer = 0, mirrorFrame = 0;
+    var MIRROR_STYLE_PROPS = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
+        'fontVariant', 'fontStretch', 'fontFeatureSettings', 'fontKerning',
+        'letterSpacing', 'wordSpacing', 'lineHeight', 'textAlign', 'textIndent',
+        'textTransform', 'textRendering', 'color', 'webkitTextFillColor', 'direction',
+        'tabSize', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+        'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+        'borderTopStyle', 'borderRightStyle', 'borderBottomStyle', 'borderLeftStyle',
+        'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor',
+        'borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius',
+        'borderBottomLeftRadius', 'backgroundColor', 'backgroundImage',
+        'backdropFilter', 'webkitBackdropFilter', 'boxShadow', 'wordBreak',
+        'overflowWrap', 'hyphens', 'opacity'];
+    function mirrored(field) {
+        for (var i = 0; i < mirrors.length; i++) if (mirrors[i].field === field) return true;
+        return false;
+    }
+    function mirrorable(field, region) {
+        if (!isTextField(field) || /^(password|number)$/i.test(field.type || '')) return false;
+        if (field.id === 'send_textarea' || field === document.activeElement) return false;
+        if (!field.value || !field.parentNode || !inNode(region, field)) return false;
+        if (field.closest('#chat')) return false;
+        var r = field.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && getComputedStyle(field).visibility !== 'hidden';
+    }
+    function makeMirror(field) {
+        var cs = getComputedStyle(field);
+        var div = document.createElement('div');
+        div.className = '__ktFieldMirror';
+        var st = div.style;
+        for (var i = 0; i < MIRROR_STYLE_PROPS.length; i++) {
+            var prop = MIRROR_STYLE_PROPS[i];
+            if (cs[prop] !== undefined) st[prop] = cs[prop];
+        }
+        st.position = 'absolute';
+        st.left = '0px';
+        st.top = '0px';
+        st.margin = '0';
+        st.boxSizing = 'border-box';
+        st.width = field.offsetWidth + 'px';
+        st.height = field.offsetHeight + 'px';
+        // A box with more text than fits: the copy scrolls too, with the same
+        // scroll bar, by finger or by dragging the selection to its edge.
+        var scrolls = field.tagName === 'TEXTAREA' && field.scrollHeight > field.clientHeight + 1;
+        st.overflowX = 'hidden';
+        st.overflowY = scrolls ? 'auto' : 'hidden';
+        st.cursor = 'text';
+        if (cs.zIndex !== 'auto') st.zIndex = cs.zIndex;
+        st.setProperty('-webkit-user-select', 'text', 'important');
+        st.setProperty('user-select', 'text', 'important');
+        if (field.tagName === 'TEXTAREA') {
+            st.whiteSpace = 'pre-wrap';
+        } else {
+            // One line, vertically centred as in a text input.
+            st.whiteSpace = 'pre';
+            var inner = field.offsetHeight -
+                (parseFloat(cs.borderTopWidth) || 0) - (parseFloat(cs.borderBottomWidth) || 0) -
+                (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0);
+            if (inner > 0) st.lineHeight = inner + 'px';
+        }
+        // One text node: an offset in it is the same index in the box's value.
+        div.textContent = field.value;
+        field.parentNode.insertBefore(div, field.nextSibling);
+        // Same text width as the box, whatever scroll bar either one has.
+        var widthDiff = div.clientWidth - field.clientWidth;
+        if (Math.abs(widthDiff) >= 0.5) {
+            st.paddingRight = Math.max(0, (parseFloat(cs.paddingRight) || 0) + widthDiff) + 'px';
+        }
+        div.scrollTop = field.scrollTop;
+        div.scrollLeft = field.scrollLeft;
+        div.addEventListener('click', onMirrorTap);
+        return div;
+    }
+    // Keep each copy exactly over its box, whatever its positioned ancestor.
+    function placeMirrors() {
+        mirrorFrame = 0;
+        var moves = [];
+        for (var i = 0; i < mirrors.length; i++) {
+            var f = mirrors[i].field.getBoundingClientRect();
+            var r = mirrors[i].mirror.getBoundingClientRect();
+            moves.push([f.left - r.left, f.top - r.top]);
+        }
+        for (var j = 0; j < mirrors.length; j++) {
+            var st = mirrors[j].mirror.style;
+            if (Math.abs(moves[j][0]) > 0.1) st.left = ((parseFloat(st.left) || 0) + moves[j][0]) + 'px';
+            if (Math.abs(moves[j][1]) > 0.1) st.top = ((parseFloat(st.top) || 0) + moves[j][1]) + 'px';
+        }
+    }
+    function scheduleMirrorPlacement() {
+        if (mirrors.length && !mirrorFrame) mirrorFrame = requestAnimationFrame(placeMirrors);
+    }
+    function mirrorFieldsIn(region) {
+        if (!PARTIAL_FIELD_MIRRORS || !region || region === chat || mirrorRegion === region) return;
+        if (mirrors.length) restoreMirrors();
+        var fields = region.querySelectorAll('textarea, input');
+        var picked = [];
+        for (var i = 0; i < fields.length && picked.length < 40; i++) {
+            if (mirrorable(fields[i], region)) picked.push(fields[i]);
+        }
+        if (!picked.length) return;
+        mirrorRegion = region;
+        for (var j = 0; j < picked.length; j++) {
+            try {
+                mirrors.push({field: picked[j], mirror: makeMirror(picked[j]),
+                    visibility: picked[j].style.visibility, value: picked[j].value});
+            } catch (_) { }
+        }
+        placeMirrors();
+        for (var k = 0; k < mirrors.length; k++) mirrors[k].field.style.visibility = 'hidden';
+        mirrorCheckTimer = setInterval(checkMirrors, 400);
+    }
+    function restoreMirrors() {
+        clearTimeout(mirrorRestoreTimer);
+        mirrorRestoreTimer = 0;
+        clearInterval(mirrorCheckTimer);
+        mirrorCheckTimer = 0;
+        stopMirrorEdgeScroll();
+        if (mirrorFrame) cancelAnimationFrame(mirrorFrame);
+        mirrorFrame = 0;
+        var list = mirrors;
+        mirrors = [];
+        mirrorRegion = null;
+        for (var i = 0; i < list.length; i++) {
+            list[i].mirror.removeEventListener('click', onMirrorTap);
+            list[i].field.style.visibility = list[i].visibility;
+            // The real box comes back scrolled to where the copy was left.
+            if (list[i].field.value === list[i].value) {
+                list[i].field.scrollTop = list[i].mirror.scrollTop;
+                list[i].field.scrollLeft = list[i].mirror.scrollLeft;
+            }
+            if (list[i].mirror.parentNode) list[i].mirror.parentNode.removeChild(list[i].mirror);
+        }
+    }
+    // The box changed, left the page or was focused by SillyTavern meanwhile:
+    // put the real boxes back straight away.
+    function checkMirrors() {
+        if (!mirrors.length || !mirrorRegion || !mirrorRegion.isConnected) return restoreMirrors();
+        for (var i = 0; i < mirrors.length; i++) {
+            var m = mirrors[i];
+            if (!m.field.isConnected || !m.mirror.isConnected || m.field.value !== m.value ||
+                m.field === document.activeElement) return restoreMirrors();
+        }
+    }
+    // Tapping a copy: the real box, with the cursor where it was tapped.
+    function onMirrorTap(e) {
+        var m = null;
+        for (var i = 0; i < mirrors.length; i++) {
+            if (mirrors[i].mirror === e.currentTarget) m = mirrors[i];
+        }
+        if (!m || hasPageSelection(window.getSelection())) return;
+        var offset = m.field.value.length;
+        var caret = document.caretRangeFromPoint && document.caretRangeFromPoint(e.clientX, e.clientY);
+        if (caret && m.mirror.contains(caret.startContainer)) offset = caret.startOffset;
+        var field = m.field;
+        restoreMirrors();
+        try {
+            field.focus();
+            field.setSelectionRange(offset, offset);
+        } catch (_) { }
+    }
+    // A marker picked up inside a copy is held there (begin() makes the copy
+    // the drag's region, so the native side clamps to it and scrolls it).
+    // With the other marker outside the box, it is let out once the box has
+    // scrolled all the way in the direction it's being dragged: the drag's
+    // region becomes the panel again and the marker carries on into the page.
+    var mirrorHold = null;     // {mirror, panel, release}
+    var MIRROR_RELEASE_ZONE = 24;
+    function mirrorOfNode(node) {
+        var el = node && (node.nodeType === 1 ? node : node.parentElement);
+        var m = el && el.closest ? el.closest('.__ktFieldMirror') : null;
+        return m && mirrors.some(function (x) { return x.mirror === m; }) ? m : null;
+    }
+    // The copy a selection end is in: inside its text, or parked right
+    // against it (Chromium sometimes puts an end just after the copy element
+    // when it was let go at the very end of the box's text).
+    function endpointMirror(node, offset) {
+        var m = mirrorOfNode(node);
+        if (m || !node || node.nodeType !== 1) return m;
+        var before = offset > 0 ? node.childNodes[offset - 1] : null;
+        if (before && before.nodeType === 1 && before.classList &&
+            before.classList.contains('__ktFieldMirror')) return mirrorOfNode(before);
+        return null;
+    }
+    // The copy under a grabbed marker. The marker hangs below the text line
+    // it belongs to, so allow some room below (and a little round) the copy.
+    function mirrorAtPoint(x, y) {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+        for (var i = 0; i < mirrors.length; i++) {
+            var r = visibleRect(mirrors[i].mirror);
+            if (r.bottom <= r.top) continue;
+            if (x >= r.left - 16 && x <= r.right + 16 && y >= r.top - 4 && y <= r.bottom + 28) {
+                return mirrors[i].mirror;
+            }
+        }
+        return null;
+    }
+    function mirrorPoint(x, y, afterScroll) {
+        var hold = mirrorHold;
+        if (!hold || !hold.release || activeRegion !== hold.mirror || !Number.isFinite(y)) return;
+        var m = hold.mirror;
+        // The part of the box actually on screen: that's what the native side
+        // keeps the marker inside. A box partly hidden below (or above) the
+        // panel's visible area could otherwise never reach its edge zone.
+        var r = visibleRect(m);
+        // How far the drag has recently gone up or down: a turn the other way
+        // (more than finger wobble) starts the count again.
+        var dy = afterScroll ? 0 : y - hold.lastY;
+        if (!afterScroll) hold.lastY = y;
+        if (dy > 0) {
+            hold.downTravel += dy;
+            if (dy > 2) { hold.upTravel = 0; hold.scrolledUp = false; }
+        } else if (dy < 0) {
+            hold.upTravel -= dy;
+            if (dy < -2) { hold.downTravel = 0; hold.scrolledDown = false; }
+        }
+        var atTop = m.scrollTop <= 0.5;
+        var atBottom = m.scrollTop + m.clientHeight >= m.scrollHeight - 0.5;
+        // Let it out only when the drag is heading toward that edge (not just
+        // because it began on the first or last visible line), the box has
+        // nothing left to scroll that way, and the point has reached the edge.
+        // Picked up right at the edge it only needs a few px toward it: the
+        // native side holds the point inside the box, so it can't go further.
+        // The point is the caret, reported 12px above the marker's tip, and
+        // the native side keeps the tip a few px inside the box: so at the
+        // bottom edge it can never get closer than about 16px. Allow for that.
+        var zone = Math.min(MIRROR_RELEASE_ZONE, (r.bottom - r.top) * 0.2);
+        // Scrolled to the end by dragging that way: carry straight on out (the
+        // finger is held at the edge, so further pushing can't be seen).
+        if ((atTop && (hold.upTravel >= 4 || hold.scrolledUp) && y <= r.top + zone) ||
+            (atBottom && (hold.downTravel >= 4 || hold.scrolledDown) &&
+                y >= r.bottom - zone - 16)) {
+            mirrorHold = null;
+            activeRegion = hold.panel && hold.panel.isConnected ? hold.panel : mirrorRegion;
+            report(true);
+        }
+    }
+    // Kept for the restore/stop paths; the copies no longer scroll by
+    // themselves while a marker passes through them.
+    function stopMirrorEdgeScroll() { }
+    // Both ends of the selection in the same copy, after a drag: move the
+    // selection into the real box at the same spot (Cut and Paste then work,
+    // and both markers stay in the box like any selection made inside it).
+    var CONVERT_TO_REAL_BOX = true;
+    function selectionIntoRealBox() {
+        if (!CONVERT_TO_REAL_BOX || activeRegion || nativeHandleActive) return;
+        var s = window.getSelection();
+        if (!hasPageSelection(s)) return;
+        var m = mirrorOfNode(s.anchorNode);
+        if (!m || mirrorOfNode(s.focusNode) !== m) return;
+        var entry = null;
+        for (var i = 0; i < mirrors.length; i++) if (mirrors[i].mirror === m) entry = mirrors[i];
+        if (!entry || entry.field.value !== entry.value) return;
+        var r = s.getRangeAt(0);
+        var length = entry.field.value.length;
+        function offsetOf(node, offset) {
+            if (node.nodeType === 3) return Math.min(offset, length);
+            return offset > 0 ? length : 0; // the copy element itself
+        }
+        var startOffset = offsetOf(r.startContainer, r.startOffset);
+        var endOffset = offsetOf(r.endContainer, r.endOffset);
+        var backward = positionCmp(s.focusNode, s.focusOffset, s.anchorNode, s.anchorOffset) < 0;
+        var scrollTop = m.scrollTop, scrollLeft = m.scrollLeft;
+        var field = entry.field;
+        restoreMirrors();
+        try {
+            field.focus({preventScroll: true});
+            field.setSelectionRange(startOffset, endOffset, backward ? 'backward' : 'forward');
+            field.scrollTop = scrollTop;
+            field.scrollLeft = scrollLeft;
+        } catch (_) { }
+    }
+
+    // On each selection change: copies while a page selection lives in a
+    // panel; real boxes back once it has ended (not during a drag).
+    function updateMirrors() {
+        if (!PARTIAL_FIELD_MIRRORS) return;
+        var s = window.getSelection();
+        if (hasPageSelection(s)) {
+            clearTimeout(mirrorRestoreTimer);
+            mirrorRestoreTimer = 0;
+            // Still touching the panel that has the copies (an end left inside
+            // a copy and moved around there, both ends moved into it, ...):
+            // keep them. Rebuilding would delete the text the selection is in.
+            // A box nested in its own scroll area would otherwise look like a
+            // different region and do exactly that.
+            if (mirrors.length && mirrorRegion &&
+                (inNode(mirrorRegion, s.anchorNode) || inNode(mirrorRegion, s.focusNode))) return;
+            var region = selectionRegion(s);
+            if (region && region !== chat) mirrorFieldsIn(region);
+            else if (region === chat && mirrors.length) restoreMirrors();
+        } else if (mirrors.length && !mirrorRestoreTimer) {
+            mirrorRestoreTimer = setTimeout(function () {
+                mirrorRestoreTimer = 0;
+                if (!hasPageSelection(window.getSelection()) && !nativeHandleActive &&
+                    !activeRegion) restoreMirrors();
+            }, 200);
+        }
+    }
+
     // ---- Long-press drag -------------------------------------------------
     // Called by the native side once a finger that long-pressed a word starts
     // dragging. Same regions and same scrolling as a handle drag; no DOM
@@ -775,6 +1225,10 @@
     window.__stLongPressDragEnd = function (x, y) {
         if (longPressActive) setHandleDragging(false, x, y);
     };
+    window.addEventListener('touchend', function () { stopMirrorEdgeScroll(); },
+        {capture:true, passive:true});
+    window.addEventListener('touchcancel', function () { stopMirrorEdgeScroll(); },
+        {capture:true, passive:true});
     window.addEventListener('touchstart', function (e) {
         lastTouchStart = performance.now();
         var t = e.touches && e.touches[0];
@@ -795,6 +1249,7 @@
         if (hasPageSelection(window.getSelection())) lastSelectionChange = performance.now();
         window.__stSelectionAnchorLock.check();
         scheduleConfine();
+        updateMirrors();
         report(true);
     }, {capture:true, passive:true});
     document.addEventListener('select', function () { report(true); },
@@ -802,12 +1257,16 @@
     chat.addEventListener('scroll', function () { report(false); }, {passive:true});
     // Settings panels: report while the region of the selection scrolls.
     document.addEventListener('scroll', function (e) {
+        scheduleMirrorPlacement();
         if (e.target !== chat && (e.target === activeRegion || e.target === reportRegion)) {
             report(false);
         }
     }, {capture:true, passive:true});
-    window.addEventListener('resize', function () { report(true); }, {passive:true});
+    window.addEventListener('resize', function () {
+        scheduleMirrorPlacement();
+        report(true);
+    }, {passive:true});
     window.addEventListener('pageshow', function () { report(true); }, {passive:true});
     report(true);
-    return 'native-popup-handle-bridge-v11';
+    return 'native-popup-handle-bridge-v21';
 })();
