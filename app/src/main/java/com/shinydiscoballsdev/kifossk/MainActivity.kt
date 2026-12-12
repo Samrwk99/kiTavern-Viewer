@@ -54,6 +54,8 @@ import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.ConnectException
@@ -106,7 +108,6 @@ class MainActivity : AppCompatActivity() {
     private var settingsFragment: SettingsFragment? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
-    private val fileChooserResultCode = 1
 
     private lateinit var noPagePinger: NoPagePinger
     private var activityResumed = false
@@ -156,6 +157,8 @@ class MainActivity : AppCompatActivity() {
     private var errorCoverActive = false
     private val serverCheckInFlight = AtomicBoolean(false)
     private var handingWebViewToRecreatedActivity = false
+    // Close App was pressed: the process ends once this Activity is gone.
+    private var closingApp = false
 
     // Screen-space IME obstruction; unlike adjustResize, the WebView retains its size.
     private var keyboardIsVisible = false
@@ -183,6 +186,16 @@ class MainActivity : AppCompatActivity() {
         val downloads: BlobDownloaderInterface,
         val selectionAutoScroller: SillyTavernSelectionAutoScroller
     )
+
+    /**
+     * Carries the live WebView (a RetainedBrowser) from an Activity being
+     * recreated (theme change, rotation...) to the new one: ViewModels survive
+     * recreation, so the page's DOM and JavaScript state survive with it.
+     */
+    class WebViewHandoff : ViewModel() {
+        var browser: Any? = null
+    }
+    private val webViewHandoff by lazy { ViewModelProvider(this)[WebViewHandoff::class.java] }
     private var retainedDownloadBridge: BlobDownloaderInterface? = null
     private var selectionAutoScroller: SillyTavernSelectionAutoScroller? = null
     private var findOnPageBar: FindOnPageBar? = null
@@ -217,6 +230,26 @@ class MainActivity : AppCompatActivity() {
             "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width\">" +
             "<style>html,body{margin:0;height:100%;background:#1a1a2e}</style></head>" +
             "<body></body></html>"
+    }
+
+    // The file picker for the page's file uploads.
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val resultCode = result.resultCode
+        val data = result.data
+        val results = if (data == null || resultCode != RESULT_OK) {
+            null
+        } else {
+            data.clipData?.let { clip ->
+                (0 until clip.itemCount)
+                    .mapNotNull { clip.getItemAt(it).uri }
+                    .toTypedArray()
+                    .takeIf { it.isNotEmpty() }
+            } ?: WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+        }
+        filePathCallback?.onReceiveValue(results)
+        filePathCallback = null
     }
 
     private val requestPermissionLauncher = registerForActivityResult(
@@ -277,9 +310,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Trial of the Stack Overflow adjustPan + page-side keyboard positioning.
-     * Do not combine it with the old native IME padding/adjustResize behaviour.
-     * We retain edge-to-edge for the existing native Settings presentation.
+     * Keyboard handling: the window pans (adjustPan) and the page places
+     * itself above the keyboard (installKeyboardLift). Don't combine with IME
+     * padding or adjustResize. Edge-to-edge stays, for the settings overlay.
      */
     private fun configureKeyboardInsets() {
         @Suppress("DEPRECATION")
@@ -495,17 +528,12 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 // Fields outside the chat shell (prompt editors, settings,
-                // popups) are not moved by the shell resize below. The WebView
-                // is never resized for the IME, so Chromium believes the area
-                // under the keyboard is visible and, while typing or dragging
-                // a selection handle, scrolls the caret down behind it.
-                // Chromium keeps the caret inside the visible area of each
-                // scroll box, so the scroll box around the focused field is
-                // temporarily ended at the keyboard's top edge. Its contents,
-                // the field included, are pinned at their current size first:
-                // fields that fill a panel (those with an expand icon) must
-                // not be squashed; the panel just becomes scrollable instead.
-                // Everything is restored when the keyboard closes.
+                // popups) aren't moved by the shell resize below. The WebView
+                // isn't resized for the keyboard, so Chromium would scroll the
+                // caret down behind it. So the scroll box around the focused
+                // field ends at the keyboard's top for now, its contents pinned
+                // at their size first (fields that fill a panel must not be
+                // squashed). Restored when the keyboard closes.
                 var fittedEditors = [];
                 var fittedKey = '';
                 var fittedActive = null;
@@ -914,7 +942,8 @@ class MainActivity : AppCompatActivity() {
     private fun setupWebView(savedInstanceState: Bundle?) {
         applyRuntimeSettings()
         val forceReload = intent?.getBooleanExtra(EXTRA_RELOAD, false) == true
-        val retained = lastCustomNonConfigurationInstance as? RetainedBrowser
+        val retained = webViewHandoff.browser as? RetainedBrowser
+        webViewHandoff.browser = null
         retainedDownloadBridge = retained?.downloads
         val retainedWebView = retained?.view
         webView = createConfiguredWebView(retainedWebView)
@@ -934,7 +963,7 @@ class MainActivity : AppCompatActivity() {
             installKeyboardLift(webView)
             updateChatFocusPolicy(webView)
             installScrollbarDrag(webView)
-            installNativeSelectionBoundaries(webView)
+            installSelectionScript(webView)
         }
 
         // If this is a configuration/recreation hand-off, keep the same WebView object
@@ -1023,7 +1052,7 @@ class MainActivity : AppCompatActivity() {
         view.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
+            enableWebSqlOnOlderWebViews()
             builtInZoomControls = true
             displayZoomControls = false
             useWideViewPort = true
@@ -1040,7 +1069,7 @@ class MainActivity : AppCompatActivity() {
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
-        view.addJavascriptInterface(blobDownloader, "BlobDownloader")
+        view.addJavascriptInterface(blobDownloader, "KiTavernBlobDownloader")
         // Reuse the bridge with retained WebViews (rotation does not re-inject
         // JavaScript interfaces into an already-loaded page).
         val scrollbarBridge = (view.tag as? ScrollbarTouchBridge)
@@ -1049,9 +1078,9 @@ class MainActivity : AppCompatActivity() {
                 view.addJavascriptInterface(it, "KiTavernScrollbarTouch")
             }
 
-        // Keep Chromium's built-in text selection and native Android handles.
-        // Only the existing dedicated scrollbar-thumb gesture is intercepted;
-        // every other touch/long press goes directly to WebView.
+        // Chromium keeps its own text selection and markers. Intercepted here:
+        // the scroll bar thumb drag, and the hold-and-drag moves the selection
+        // assist takes over. Everything else goes straight to the WebView.
         var nativeScrollbarTouch = false
         var nativeScrollbarPointerId = -1
         var nativeScrollbarY = 0f
@@ -1164,8 +1193,8 @@ class MainActivity : AppCompatActivity() {
                     return@setOnTouchListener true
                 }
             }
-            // Long-press-then-drag selection: true only for events the
-            // scroller has already forwarded to WebView with a clamped position.
+            // Hold-and-drag selection: true for events the selection assist
+            // takes over (held back, or forwarded with a clamped position).
             val forwarded = selectionAutoScroller?.onWebViewTouch(event) == true
             if (event.actionMasked == MotionEvent.ACTION_UP ||
                 event.actionMasked == MotionEvent.ACTION_CANCEL) {
@@ -1273,7 +1302,7 @@ class MainActivity : AppCompatActivity() {
                     installKeyboardLift(view)
                     updateChatFocusPolicy(view)
                     installScrollbarDrag(view)
-                    installNativeSelectionBoundaries(view)
+                    installSelectionScript(view)
                     installDebugHeartbeat(view)
                 }
                 mainFrameLoading = false
@@ -1341,8 +1370,9 @@ class MainActivity : AppCompatActivity() {
 
             // Hosted servers: while SillyTavern is starting, stopping or cut off
             // behind a proxy (Cloudflare, nginx...), the proxy answers with its
-            // own error page (502/503/504, Cloudflare 520-524 and 530). Show the "No Connection" page instead, which
-            // explains it and loads SillyTavern once it answers properly.
+            // own error page (502/503/504, Cloudflare 520-524 and 530). Show the
+            // "No Connection" page instead, which explains it and loads
+            // SillyTavern once it answers properly.
             override fun onReceivedHttpError(
                 view: WebView?,
                 request: WebResourceRequest?,
@@ -1373,7 +1403,7 @@ class MainActivity : AppCompatActivity() {
                 val failedUrl = error.url ?: return
                 val isPage = lastMainFrameRequestUrl?.let { sameUrl(it, failedUrl) } == true ||
                     view.url?.let { sameUrl(it, failedUrl) } == true
-                if (!isPage) return // one file of the page: just blocked, as before
+                if (!isPage) return // one file of the page: just blocked
                 val code = when (error.primaryError) {
                     SslError.SSL_UNTRUSTED -> "net::ERR_CERT_AUTHORITY_INVALID"
                     SslError.SSL_IDMISMATCH -> "net::ERR_CERT_COMMON_NAME_INVALID"
@@ -1516,7 +1546,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 return try {
-                    startActivityForResult(chooserIntent, fileChooserResultCode)
+                    fileChooserLauncher.launch(chooserIntent)
                     true
                 } catch (e: Exception) {
                     Log.e(TAG, "Unable to open file chooser", e)
@@ -1595,7 +1625,7 @@ class MainActivity : AppCompatActivity() {
                     addRequestHeader("User-Agent", userAgent)
                     setDescription("Downloading...")
                     setTitle(fileName)
-                    allowScanningByMediaScanner()
+                    scanWithMediaScannerOnOlderAndroid()
                     setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                     setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
                 }
@@ -1649,7 +1679,7 @@ class MainActivity : AppCompatActivity() {
         targetView?.evaluateJavascript(
             """
             (function() {
-                var blob = window.__blobRegistry && window.__blobRegistry[$quotedUrl];
+                var blob = window.__kiTavernBlobRegistry && window.__kiTavernBlobRegistry[$quotedUrl];
                 function saveBlob(b) {
                     if (window.__kiTavernSaveBlob) window.__kiTavernSaveBlob(b, 'download');
                 }
@@ -1683,34 +1713,34 @@ class MainActivity : AppCompatActivity() {
     private fun injectBlobInterceptor(targetView: WebView) {
         val js = """
             (function() {
-                if (window.__blobInterceptorInstalled) return;
-                window.__blobInterceptorInstalled = true;
-                window.__blobRegistry = window.__blobRegistry || {};
+                if (window.__kiTavernBlobInterceptorInstalled) return;
+                window.__kiTavernBlobInterceptorInstalled = true;
+                window.__kiTavernBlobRegistry = window.__kiTavernBlobRegistry || {};
 
                 var create = URL.createObjectURL;
                 URL.createObjectURL = function(blob) {
                     var url = create.call(this, blob);
-                    window.__blobRegistry[url] = blob;
+                    window.__kiTavernBlobRegistry[url] = blob;
                     return url;
                 };
                 var revoke = URL.revokeObjectURL;
                 URL.revokeObjectURL = function(url) {
-                    delete window.__blobRegistry[url];
+                    delete window.__kiTavernBlobRegistry[url];
                     return revoke.call(this, url);
                 };
 
                 // Stream Blob slices across the bridge. Do not materialize the whole
                 // file as a Base64 string in JavaScript and again in Kotlin.
                 window.__kiTavernSaveBlob = function(blob, filename) {
-                    var token = BlobDownloader.beginDownload(blob.type || 'application/octet-stream',
+                    var token = KiTavernBlobDownloader.beginDownload(blob.type || 'application/octet-stream',
                         filename || 'download');
                     if (!token) return;
                     var offset = 0;
                     var chunkSize = 192 * 1024;
-                    function abort() { BlobDownloader.cancelDownload(token); }
+                    function abort() { KiTavernBlobDownloader.cancelDownload(token); }
                     function next() {
                         if (offset >= blob.size) {
-                            BlobDownloader.finishDownload(token);
+                            KiTavernBlobDownloader.finishDownload(token);
                             return;
                         }
                         var slice = blob.slice(offset, offset + chunkSize);
@@ -1718,7 +1748,7 @@ class MainActivity : AppCompatActivity() {
                         reader.onload = function() {
                             var result = reader.result || '';
                             var separator = result.indexOf(',');
-                            if (separator < 0 || !BlobDownloader.appendChunk(token,
+                            if (separator < 0 || !KiTavernBlobDownloader.appendChunk(token,
                                     result.substring(separator + 1))) {
                                 abort();
                                 return;
@@ -1736,7 +1766,7 @@ class MainActivity : AppCompatActivity() {
                 function interceptDownload(element) {
                     var href = element.getAttribute('href');
                     if (!href || href.indexOf('blob:') !== 0) return false;
-                    var blob = window.__blobRegistry[href];
+                    var blob = window.__kiTavernBlobRegistry[href];
                     var filename = element.getAttribute('download') || 'download';
                     function saveBlob(b) { window.__kiTavernSaveBlob(b, filename); }
                     if (blob) saveBlob(blob);
@@ -1834,9 +1864,8 @@ class MainActivity : AppCompatActivity() {
                     '}';
                 (document.head || document.documentElement).appendChild(style);
 
-                // Colour the actual scrollbar thumb when pressed, without overlays.
-                // Preserve its existing
-                // transparent border/shape so it does not appear to get wider.
+                // Colour the actual thumb while pressed, without overlays, keeping
+                // its transparent border/shape so it doesn't look wider.
                 var pressedClass = '__kiTavernScrollbarPressed';
                 var pressedStyle = document.createElement('style');
                 pressedStyle.textContent =
@@ -2152,14 +2181,14 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /** CSS-only boundaries; Android WebView owns all selection handles and gestures. */
-    private fun installNativeSelectionBoundaries(target: WebView) {
+    /** Injects the selection assist script (see SillyTavernSelectionAutoScroller). */
+    private fun installSelectionScript(target: WebView) {
         if (!UrlValidator.isValid(target.url)) return
         try {
             selectionAutoScroller?.onPageReady()
             val script = assets.open("native_selection_boundaries.js").bufferedReader().use { it.readText() }
             target.evaluateJavascript(script) { result ->
-                if (diagnosticsEnabled) Log.d(TAG, "Native selection boundary CSS: $result")
+                if (diagnosticsEnabled) Log.d(TAG, "Selection script: $result")
             }
         } catch (e: Exception) {
             Log.e(TAG, "Could not install native selection boundaries", e)
@@ -2200,13 +2229,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Shows kt-viewer's own "No Connection" page instead of Android's built-in
+     * Shows the app's own "No Connection" page instead of Android's built-in
      * error page. Posted, not run inside the error callback: WebView commits its
      * own error page after onReceivedError returns, and a load started inside
      * the callback could lose to it. error: e.g. "net::ERR_CONNECTION_REFUSED".
+     * force: Android's error page is known to be showing, so go ahead even if
+     * an earlier redirect is still marked as pending (it evidently lost).
      */
-    // force: Android's error page is known to be showing, so go ahead even if
-    // an earlier redirect is still marked as pending (it evidently lost).
     private fun showNoPage(view: WebView, failedUrl: String, error: String?,
                            force: Boolean = false) {
         if ((noPageRedirectPending && !force) || isNoPageAssetUrl(failedUrl)) return
@@ -2403,7 +2432,7 @@ class MainActivity : AppCompatActivity() {
         if (key == lastPingStatusShown) return
         lastPingStatusShown = key
         webView.evaluateJavascript(
-            "window.__kiNoPageStatus && window.__kiNoPageStatus($status,$online);", null
+            "window.__kiTavernNoPageStatus && window.__kiTavernNoPageStatus($status,$online);", null
         )
     }
 
@@ -2538,10 +2567,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Check the server whenever kt-viewer is on screen, the settings pane is
+     * Check the server whenever the app is on screen, the settings pane is
      * closed, and the page actually showing is the fully loaded "No
      * Connection" page. Decided from what is on screen now, not from the
-     * order page-load events arrived in (that order used to stop the checks).
+     * order page-load events arrived in.
      */
     private fun shouldPingNoPageTarget(): Boolean {
         return activityResumed &&
@@ -2584,7 +2613,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // The checker runs whenever kt-viewer is on screen and only contacts the
+    // The checker runs whenever the app is on screen and only contacts the
     // server while shouldPingNoPageTarget() is true; leaving the app stops it.
     private fun updateNoPagePinger() {
         if (!::noPagePinger.isInitialized) return
@@ -2605,6 +2634,22 @@ class MainActivity : AppCompatActivity() {
             }
         }
         fragment.onSettingsChanged = { applyRuntimeSettings() }
+        fragment.onCloseApp = { closeApp() }
+    }
+
+    /**
+     * Close App (settings): closes the app completely, like a force stop.
+     * Keep Alive stops (its setting is unchanged, so it starts again on the
+     * next open), the app leaves the recent apps, and once the page is torn
+     * down in onDestroy the process ends, which also forgets server logins.
+     */
+    private fun closeApp() {
+        if (closingApp) return
+        closingApp = true
+        // Stopped first: once stopped, Android won't restart it when the
+        // process ends.
+        KeepAliveService.stop(this)
+        finishAndRemoveTask()
     }
 
     private fun showSettings() {
@@ -2642,24 +2687,6 @@ class MainActivity : AppCompatActivity() {
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         settingsFragment?.let { if (it.handleTouchEvent(event)) return true }
         return super.dispatchTouchEvent(event)
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == fileChooserResultCode) {
-            val results = if (data == null || resultCode != RESULT_OK) {
-                null
-            } else {
-                data.clipData?.let { clip ->
-                    (0 until clip.itemCount)
-                        .mapNotNull { clip.getItemAt(it).uri }
-                        .toTypedArray()
-                        .takeIf { it.isNotEmpty() }
-                } ?: WebChromeClient.FileChooserParams.parseResult(resultCode, data)
-            }
-            filePathCallback?.onReceiveValue(results)
-            filePathCallback = null
-        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -2720,19 +2747,6 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
     }
 
-    override fun onRetainCustomNonConfigurationInstance(): Any? {
-        if (!isFinishing && ::webView.isInitialized) {
-            // Keep the same WebView through rotations/recreation so the current DOM and
-            // JavaScript heap survive. The new Activity rebinds its clients to itself.
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            (webView.context as? MutableContextWrapper)?.baseContext = applicationContext
-            handingWebViewToRecreatedActivity = true
-            return RetainedBrowser(webView, blobDownloader,
-                requireNotNull(selectionAutoScroller))
-        }
-        return super.onRetainCustomNonConfigurationInstance()
-    }
-
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         // Diagnostic only: forcing a reload or clearing the cache here would
@@ -2743,6 +2757,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (isChangingConfigurations && !isFinishing && ::webView.isInitialized) {
+            // Keep the same WebView through rotations/recreation so the current DOM and
+            // JavaScript heap survive. The new Activity rebinds its clients to itself.
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            (webView.context as? MutableContextWrapper)?.baseContext = applicationContext
+            handingWebViewToRecreatedActivity = true
+            webViewHandoff.browser = RetainedBrowser(webView, blobDownloader,
+                requireNotNull(selectionAutoScroller))
+        }
         httpLogin.dismissAll()
         findOnPageBar?.dismiss()
         findOnPageBar = null
@@ -2780,6 +2803,27 @@ class MainActivity : AppCompatActivity() {
 
         // IMPORTANT: KeepAliveService is intentionally not stopped here.
         super.onDestroy()
+
+        if (closingApp) {
+            // A moment for the service and WebView to finish shutting down.
+            Handler(Looper.getMainLooper()).postDelayed({
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, 300L)
+        }
+    }
+
+    // Web SQL is deprecated in WebView (no replacement); kept on for WebView
+    // versions that still have it.
+    @Suppress("DEPRECATION")
+    private fun WebSettings.enableWebSqlOnOlderWebViews() {
+        databaseEnabled = true
+    }
+
+    // Android 10+ always scans downloads into the media library (the call is
+    // deprecated there and does nothing); older Android needs asking.
+    @Suppress("DEPRECATION")
+    private fun DownloadManager.Request.scanWithMediaScannerOnOlderAndroid() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) allowScanningByMediaScanner()
     }
 
 }
