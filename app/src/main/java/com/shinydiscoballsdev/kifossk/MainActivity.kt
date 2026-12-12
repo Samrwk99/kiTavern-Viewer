@@ -156,7 +156,9 @@ class MainActivity : AppCompatActivity() {
     // switches to nopage.html, so Android's error page is never seen.
     private var errorCoverActive = false
     private val serverCheckInFlight = AtomicBoolean(false)
-    private var handingWebViewToRecreatedActivity = false
+    // The WebView outlives this Activity (handed to a recreated one, or
+    // parked after a swipe-away), so onDestroy must not destroy it.
+    private var handingOffWebView = false
     // Close App was pressed: the process ends once this Activity is gone.
     private var closingApp = false
 
@@ -205,6 +207,11 @@ class MainActivity : AppCompatActivity() {
         }
 
     companion object {
+        // The live page, parked when the app was swiped away with "Keep page
+        // after swiping away" on. Lives as long as the process (kept running
+        // by Keep Alive); the next MainActivity takes it back.
+        private var parkedBrowser: RetainedBrowser? = null
+
         // Scroll bar grab zone width (CSS px), measured in from the right edge
         // of the scroll bar. Used by both the app and the page, so this is the
         // one number to tune: smaller leaves more room for buttons near the bar,
@@ -942,7 +949,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupWebView(savedInstanceState: Bundle?) {
         applyRuntimeSettings()
         val forceReload = intent?.getBooleanExtra(EXTRA_RELOAD, false) == true
-        val retained = webViewHandoff.browser as? RetainedBrowser
+        val retained = webViewHandoff.browser as? RetainedBrowser ?: takeParkedBrowser()
         webViewHandoff.browser = null
         retainedDownloadBridge = retained?.downloads
         val retainedWebView = retained?.view
@@ -1325,7 +1332,8 @@ class MainActivity : AppCompatActivity() {
             override fun onReceivedHttpAuthRequest(
                 view: WebView?, handler: HttpAuthHandler?, host: String?, realm: String?
             ) {
-                if (view == null || handler == null || host.isNullOrBlank()) {
+                // No screen to ask on (the page is parked or being handed over).
+                if (view == null || handler == null || host.isNullOrBlank() || isDestroyed) {
                     handler?.cancel()
                     return
                 }
@@ -1652,6 +1660,8 @@ class MainActivity : AppCompatActivity() {
             ?: KioskPrefs.getUrl(this)
 
         (deadWebView.parent as? ViewGroup)?.removeView(deadWebView)
+        // Parked page lost: the next open starts a new one.
+        if (parkedBrowser?.view === deadWebView) parkedBrowser = null
         // A terminated renderer cannot finish its active Blob transfers.
         retainedDownloadBridge?.cancelAllDownloads()
         try {
@@ -2762,8 +2772,16 @@ class MainActivity : AppCompatActivity() {
             // JavaScript heap survive. The new Activity rebinds its clients to itself.
             (webView.parent as? ViewGroup)?.removeView(webView)
             (webView.context as? MutableContextWrapper)?.baseContext = applicationContext
-            handingWebViewToRecreatedActivity = true
+            handingOffWebView = true
             webViewHandoff.browser = RetainedBrowser(webView, blobDownloader,
+                requireNotNull(selectionAutoScroller))
+        } else if (isFinishing && !closingApp && ::webView.isInitialized && keepPageAllowed()) {
+            // Swiped away: park the live page for the next open instead of
+            // destroying it (Close App never parks).
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            (webView.context as? MutableContextWrapper)?.baseContext = applicationContext
+            handingOffWebView = true
+            parkedBrowser = RetainedBrowser(webView, blobDownloader,
                 requireNotNull(selectionAutoScroller))
         }
         httpLogin.dismissAll()
@@ -2786,7 +2804,7 @@ class MainActivity : AppCompatActivity() {
         pendingWebPermission?.deny()
         pendingWebPermission = null
 
-        if (::webView.isInitialized && !handingWebViewToRecreatedActivity) {
+        if (::webView.isInitialized && !handingOffWebView) {
             selectionAutoScroller?.close()
             try {
                 webView.stopLoading()
@@ -2810,6 +2828,25 @@ class MainActivity : AppCompatActivity() {
                 android.os.Process.killProcess(android.os.Process.myPid())
             }, 300L)
         }
+    }
+
+    private fun keepPageAllowed(): Boolean =
+        KioskPrefs.getKeepAlive(this) && KioskPrefs.getKeepPageAfterSwipe(this)
+
+    // The parked page, if any. Thrown away if Keep Alive or the option has
+    // been turned off since.
+    private fun takeParkedBrowser(): RetainedBrowser? {
+        val parked = parkedBrowser ?: return null
+        parkedBrowser = null
+        if (keepPageAllowed()) return parked
+        try {
+            parked.selectionAutoScroller.close()
+            parked.view.destroy()
+            parked.downloads.cancelAllDownloads()
+        } catch (e: Exception) {
+            Log.w(TAG, "Parked WebView cleanup failed", e)
+        }
+        return null
     }
 
     // Web SQL is deprecated in WebView (no replacement); kept on for WebView
