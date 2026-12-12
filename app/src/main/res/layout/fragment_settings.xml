@@ -224,6 +224,23 @@
             android:checked="true"
             android:text="Keep connection alive in background"/>
 
+        <!-- Greyed out (disabled) while Keep Alive is off. -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchKeepPageAfterSwipe"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="Keep page after swiping away"
+            android:layout_marginTop="8dp"/>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Reopening returns to the same page without reloading. Use Reload Site to start fresh."
+            android:textSize="12sp"
+            android:textColor="?android:attr/textColorHint"
+            android:layout_marginTop="4dp"/>
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

@@ -28,6 +28,7 @@ class SettingsFragment : Fragment() {
     private lateinit var editTextUrl: EditText
     private lateinit var switchScreenOn: SwitchCompat
     private lateinit var switchKeepAlive: SwitchCompat
+    private lateinit var switchKeepPageAfterSwipe: SwitchCompat
     private lateinit var switchShowNotification: SwitchCompat
     private lateinit var switchAutoFocusChatInput: SwitchCompat
     private lateinit var spinnerOrientation: Spinner
@@ -114,6 +115,7 @@ class SettingsFragment : Fragment() {
         editTextUrl = view.findViewById(R.id.editTextUrl)
         switchScreenOn = view.findViewById(R.id.switchScreenOn)
         switchKeepAlive = view.findViewById(R.id.switchKeepAlive)
+        switchKeepPageAfterSwipe = view.findViewById(R.id.switchKeepPageAfterSwipe)
         switchShowNotification = view.findViewById(R.id.switchShowNotification)
         switchAutoFocusChatInput = view.findViewById(R.id.switchAutoFocusChatInput)
         spinnerOrientation = view.findViewById(R.id.spinnerOrientation)
@@ -132,17 +134,25 @@ class SettingsFragment : Fragment() {
         editTextUrl.setText(KioskPrefs.getUrl(ctx))
         switchScreenOn.isChecked = KioskPrefs.getScreenOn(ctx)
         switchKeepAlive.isChecked = KioskPrefs.getKeepAlive(ctx)
+        switchKeepPageAfterSwipe.isChecked = KioskPrefs.getKeepPageAfterSwipe(ctx)
+        switchKeepPageAfterSwipe.isEnabled = switchKeepAlive.isChecked
         switchShowNotification.isChecked = KioskPrefs.getShowNotification(ctx)
         switchAutoFocusChatInput.isChecked = KioskPrefs.getAutoFocusChatInput(ctx)
 
         switchKeepAlive.setOnCheckedChangeListener { _, enabled ->
             KioskPrefs.setKeepAlive(ctx, enabled)
+            // Keeping the page needs Keep Alive; its own setting is kept as is.
+            switchKeepPageAfterSwipe.isEnabled = enabled
             if (enabled) {
                 KeepAliveService.start(ctx)
             } else {
                 // This is the setting-controlled stop path. MainActivity.onDestroy never stops it.
                 KeepAliveService.stop(ctx)
             }
+        }
+
+        switchKeepPageAfterSwipe.setOnCheckedChangeListener { _, enabled ->
+            KioskPrefs.setKeepPageAfterSwipe(ctx, enabled)
         }
 
         switchShowNotification.setOnCheckedChangeListener { _, showDetails ->
