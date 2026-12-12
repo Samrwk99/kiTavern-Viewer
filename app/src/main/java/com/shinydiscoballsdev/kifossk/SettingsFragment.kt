@@ -15,9 +15,11 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.SwitchCompat
 import androidx.fragment.app.Fragment
 
@@ -26,18 +28,32 @@ class SettingsFragment : Fragment() {
     private lateinit var editTextUrl: EditText
     private lateinit var switchScreenOn: SwitchCompat
     private lateinit var switchKeepAlive: SwitchCompat
+    private lateinit var switchKeepPageAfterSwipe: SwitchCompat
     private lateinit var switchShowNotification: SwitchCompat
     private lateinit var switchAutoFocusChatInput: SwitchCompat
     private lateinit var spinnerOrientation: Spinner
     private lateinit var spinnerTheme: Spinner
     private lateinit var btnSave: Button
     private lateinit var btnReload: Button
+    private lateinit var btnCloseApp: Button
     private lateinit var textExternalBrowserStatus: TextView
     private lateinit var btnChooseExternalBrowser: Button
     private lateinit var btnResetExternalBrowser: Button
     private lateinit var textBatteryStatus: TextView
     private lateinit var btnBatteryExemption: Button
     private lateinit var btnBatterySettings: Button
+
+    private var savedLogins: SavedLoginsSection? = null
+    // Android's own "confirm your PIN" screen, for viewing saved passwords on
+    // older Android (newer Android uses its fingerprint/PIN prompt instead).
+    private var unlockResult: ((Boolean) -> Unit)? = null
+    private val unlockLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = unlockResult
+        unlockResult = null
+        callback?.invoke(result.resultCode == android.app.Activity.RESULT_OK)
+    }
 
     private var startX = 0f
     private var startY = 0f
@@ -46,13 +62,52 @@ class SettingsFragment : Fragment() {
 
     var onDismiss: (() -> Unit)? = null
     var onReload: (() -> Unit)? = null
+    var onCloseApp: (() -> Unit)? = null
     var onSettingsChanged: (() -> Unit)? = null
 
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?
-    ): View = inflater.inflate(R.layout.fragment_settings, container, false)
+    ): View {
+        // The main settings page, with the Saved Credentials page over it
+        // (hidden until opened).
+        val root = FrameLayout(inflater.context)
+        root.addView(inflater.inflate(R.layout.fragment_settings, root, false))
+        root.addView(inflater.inflate(R.layout.fragment_saved_credentials, root, false))
+        return root
+    }
+
+    private var credentialsPage: View? = null
+
+    private fun isSubPageOpen(): Boolean = credentialsPage?.visibility == View.VISIBLE
+
+    private fun openSubPage() {
+        val page = credentialsPage ?: return
+        if (isSubPageOpen()) return
+        savedLogins?.refresh()
+        page.animate().cancel()
+        page.visibility = View.VISIBLE
+        page.translationX = (view?.width ?: page.width).toFloat()
+        page.animate().translationX(0f).setDuration(200)
+            .setInterpolator(DecelerateInterpolator()).start()
+    }
+
+    /** Back from Saved Credentials to the main settings page. False if it wasn't open. */
+    fun closeSubPage(): Boolean {
+        val page = credentialsPage ?: return false
+        if (!isSubPageOpen()) return false
+        savedLogins?.onLeave()
+        page.animate().cancel()
+        page.animate().translationX(page.width.toFloat()).setDuration(200)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                page.visibility = View.GONE
+                page.translationX = 0f
+            }
+            .start()
+        return true
+    }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -60,12 +115,14 @@ class SettingsFragment : Fragment() {
         editTextUrl = view.findViewById(R.id.editTextUrl)
         switchScreenOn = view.findViewById(R.id.switchScreenOn)
         switchKeepAlive = view.findViewById(R.id.switchKeepAlive)
+        switchKeepPageAfterSwipe = view.findViewById(R.id.switchKeepPageAfterSwipe)
         switchShowNotification = view.findViewById(R.id.switchShowNotification)
         switchAutoFocusChatInput = view.findViewById(R.id.switchAutoFocusChatInput)
         spinnerOrientation = view.findViewById(R.id.spinnerOrientation)
         spinnerTheme = view.findViewById(R.id.spinnerTheme)
         btnSave = view.findViewById(R.id.buttonSave)
         btnReload = view.findViewById(R.id.buttonReload)
+        btnCloseApp = view.findViewById(R.id.buttonCloseApp)
         textExternalBrowserStatus = view.findViewById(R.id.textExternalBrowserStatus)
         btnChooseExternalBrowser = view.findViewById(R.id.buttonChooseExternalBrowser)
         btnResetExternalBrowser = view.findViewById(R.id.buttonResetExternalBrowser)
@@ -77,17 +134,25 @@ class SettingsFragment : Fragment() {
         editTextUrl.setText(KioskPrefs.getUrl(ctx))
         switchScreenOn.isChecked = KioskPrefs.getScreenOn(ctx)
         switchKeepAlive.isChecked = KioskPrefs.getKeepAlive(ctx)
+        switchKeepPageAfterSwipe.isChecked = KioskPrefs.getKeepPageAfterSwipe(ctx)
+        switchKeepPageAfterSwipe.isEnabled = switchKeepAlive.isChecked
         switchShowNotification.isChecked = KioskPrefs.getShowNotification(ctx)
         switchAutoFocusChatInput.isChecked = KioskPrefs.getAutoFocusChatInput(ctx)
 
         switchKeepAlive.setOnCheckedChangeListener { _, enabled ->
             KioskPrefs.setKeepAlive(ctx, enabled)
+            // Keeping the page needs Keep Alive; its own setting is kept as is.
+            switchKeepPageAfterSwipe.isEnabled = enabled
             if (enabled) {
                 KeepAliveService.start(ctx)
             } else {
                 // This is the setting-controlled stop path. MainActivity.onDestroy never stops it.
                 KeepAliveService.stop(ctx)
             }
+        }
+
+        switchKeepPageAfterSwipe.setOnCheckedChangeListener { _, enabled ->
+            KioskPrefs.setKeepPageAfterSwipe(ctx, enabled)
         }
 
         switchShowNotification.setOnCheckedChangeListener { _, showDetails ->
@@ -150,6 +215,11 @@ class SettingsFragment : Fragment() {
             dismiss()
         }
 
+        btnCloseApp.setOnClickListener {
+            saveSettings()
+            onCloseApp?.invoke()
+        }
+
         fun updateExternalBrowserPreference() {
             textExternalBrowserStatus.text =
                 "Current: ${ExternalBrowserLauncher.selectedBrowserDescription(ctx)}"
@@ -164,12 +234,26 @@ class SettingsFragment : Fragment() {
         }
         updateExternalBrowserPreference()
 
+        credentialsPage = view.findViewById(R.id.savedCredentialsPage)
+        view.findViewById<View>(R.id.rowSavedCredentials).setOnClickListener { openSubPage() }
+        view.findViewById<View>(R.id.buttonCredentialsBack).setOnClickListener { closeSubPage() }
+
+        savedLogins = SavedLoginsSection(ctx, view) { intent, onResult ->
+            unlockResult = onResult
+            try {
+                unlockLauncher.launch(intent)
+            } catch (_: Exception) {
+                unlockResult = null
+                onResult(false)
+            }
+        }
+
         btnBatteryExemption.setOnClickListener { requestBatteryExemption(ctx) }
         btnBatterySettings.setOnClickListener { openAppBatterySettings(ctx) }
 
-        view.setBackgroundColor(
-            if (KioskPrefs.getTheme(ctx) == "light") 0xFFF5F5F5.toInt() else 0xFF1A1A2E.toInt()
-        )
+        val background = if (KioskPrefs.getTheme(ctx) == "light") 0xFFF5F5F5.toInt() else 0xFF1A1A2E.toInt()
+        view.setBackgroundColor(background)
+        credentialsPage?.setBackgroundColor(background)
         updateBatteryStatus(ctx)
     }
 
@@ -185,7 +269,8 @@ class SettingsFragment : Fragment() {
                 startX = event.rawX
                 startY = event.rawY
                 isDragging = false
-                view?.animate()?.cancel()
+                if (isSubPageOpen()) credentialsPage?.animate()?.cancel()
+                else view?.animate()?.cancel()
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -195,12 +280,34 @@ class SettingsFragment : Fragment() {
                     isDragging = true
                 }
                 if (isDragging) {
-                    view?.translationX = deltaX
+                    // Saved Credentials open: it follows the finger rightwards
+                    // only (swiping it away goes back to settings).
+                    if (isSubPageOpen()) credentialsPage?.translationX = deltaX.coerceAtLeast(0f)
+                    else view?.translationX = deltaX
                     return true
                 }
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (isDragging && isSubPageOpen()) {
+                    val page = credentialsPage ?: return false
+                    val deltaX = event.rawX - startX
+                    if (deltaX > swipeThreshold) {
+                        savedLogins?.onLeave()
+                        page.animate().translationX(page.width.toFloat()).setDuration(200)
+                            .setInterpolator(DecelerateInterpolator())
+                            .withEndAction {
+                                page.visibility = View.GONE
+                                page.translationX = 0f
+                            }
+                            .start()
+                    } else {
+                        page.animate().translationX(0f).setDuration(150)
+                            .setInterpolator(DecelerateInterpolator()).start()
+                    }
+                    isDragging = false
+                    return true
+                }
                 if (isDragging) {
                     val deltaX = event.rawX - startX
                     val fragmentView = view ?: return false
@@ -320,10 +427,20 @@ class SettingsFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         context?.let(::updateBatteryStatus)
+        savedLogins?.refresh() // a login may have been saved meanwhile
     }
 
     override fun onPause() {
         saveSettings()
+        // Leaving settings or the app: hide any shown password, lock again.
+        savedLogins?.onLeave()
         super.onPause()
+    }
+
+    override fun onDestroyView() {
+        savedLogins?.onLeave(force = true)
+        savedLogins = null
+        credentialsPage = null
+        super.onDestroyView()
     }
 }

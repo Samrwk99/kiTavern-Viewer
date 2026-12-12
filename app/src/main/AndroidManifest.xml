@@ -3,6 +3,10 @@
 
     <!-- Network access -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Unlocking (fingerprint, or PIN/pattern/password) before showing a
+         saved password. Granted automatically; no prompt to the user. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Notifications -->
@@ -58,6 +62,8 @@
 
     <application
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.KioskViewer"

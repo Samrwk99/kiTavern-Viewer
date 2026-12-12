@@ -66,6 +66,27 @@
                 android:layout_marginStart="8dp"/>
         </LinearLayout>
 
+        <!-- Same width as the buttons above (half the row, less their 8dp
+             margins), centred under them. -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_horizontal"
+            android:weightSum="2"
+            android:layout_marginTop="16dp">
+
+            <Button
+                android:id="@+id/buttonCloseApp"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Close App"
+                android:minHeight="48dp"
+                android:layout_marginStart="8dp"
+                android:layout_marginEnd="8dp"/>
+        </LinearLayout>
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -203,6 +224,23 @@
             android:checked="true"
             android:text="Keep connection alive in background"/>
 
+        <!-- Greyed out (disabled) while Keep Alive is off. -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchKeepPageAfterSwipe"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="Keep page after swiping away"
+            android:layout_marginTop="8dp"/>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Reopening returns to the same page without reloading. Use Reload Site to start fresh."
+            android:textSize="12sp"
+            android:textColor="?android:attr/textColorHint"
+            android:layout_marginTop="4dp"/>
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -219,11 +257,58 @@
             android:checked="true"
             android:text="Show background notification"/>
 
-        <!-- Battery controls added by kiTavern-Viewer background fixes. -->
+        <!-- Battery controls. -->
         <include
             layout="@layout/fragment_settings_battery_section"
             android:layout_width="match_parent"
             android:layout_height="wrap_content" />
+
+        <!-- Opens the Saved Credentials page (saved logins, excluded sites). -->
+        <LinearLayout
+            android:id="@+id/rowSavedCredentials"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:background="?attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:minHeight="56dp"
+            android:orientation="horizontal"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Saved Credentials"
+                    android:textSize="16sp"
+                    android:textColor="?android:attr/textColorSecondary"/>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Logins for servers that ask for a username and password."
+                    android:textSize="12sp"
+                    android:textColor="?android:attr/textColorHint"
+                    android:layout_marginTop="2dp"/>
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="›"
+                android:textSize="28sp"
+                android:textColor="?android:attr/textColorSecondary"
+                android:paddingStart="12dp"
+                android:paddingEnd="4dp"/>
+        </LinearLayout>
 
         <TextView
             android:layout_width="match_parent"

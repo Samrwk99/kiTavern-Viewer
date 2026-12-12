@@ -72,7 +72,7 @@ object KioskPrefs {
         editor.apply()
     }
 
-    /** Preserve the existing behaviour unless the user explicitly disables it. */
+    /** Focus the chat box automatically (default on). */
     fun getAutoFocusChatInput(context: Context): Boolean =
         getInstance(context).getBoolean("auto_focus_chat_input", true)
 
@@ -115,7 +115,7 @@ object KioskPrefs {
         if (changed) editor.apply()
     }
 
-    /** Controls whether the ongoing notification includes descriptive text; it cannot remove an FGS notification. */
+    /** Keep Alive: keep the foreground service running (default on). */
     fun getKeepAlive(context: Context): Boolean =
         getInstance(context).getBoolean("keep_alive", true)
 
@@ -123,10 +123,38 @@ object KioskPrefs {
         getInstance(context).edit().putBoolean("keep_alive", value).apply()
     }
 
+    /**
+     * Keep page after swiping away: swiping the app away parks the live page
+     * instead of destroying it (default on). Only applies while Keep Alive is on.
+     */
+    fun getKeepPageAfterSwipe(context: Context): Boolean =
+        getInstance(context).getBoolean("keep_page_after_swipe", true)
+
+    fun setKeepPageAfterSwipe(context: Context, value: Boolean) {
+        getInstance(context).edit().putBoolean("keep_page_after_swipe", value).apply()
+    }
+
+    /** Whether the ongoing notification has descriptive text; it can't remove the notification itself. */
     fun getShowNotification(context: Context): Boolean =
         getInstance(context).getBoolean("show_notification", true)
 
     fun setShowNotification(context: Context, value: Boolean) {
         getInstance(context).edit().putBoolean("show_notification", value).apply()
+    }
+
+    /** Saved Credentials: offer to save a login after logging in (default on). */
+    fun getSaveSignInInfo(context: Context): Boolean =
+        getInstance(context).getBoolean("save_sign_in_info", true)
+
+    fun setSaveSignInInfo(context: Context, value: Boolean) {
+        getInstance(context).edit().putBoolean("save_sign_in_info", value).apply()
+    }
+
+    /** Saved Credentials: log in with a saved login automatically (default on). */
+    fun getAutoSignIn(context: Context): Boolean =
+        getInstance(context).getBoolean("auto_sign_in", true)
+
+    fun setAutoSignIn(context: Context, value: Boolean) {
+        getInstance(context).edit().putBoolean("auto_sign_in", value).apply()
     }
 }

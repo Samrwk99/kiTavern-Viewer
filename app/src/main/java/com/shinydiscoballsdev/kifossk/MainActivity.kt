@@ -9,23 +9,30 @@ import android.content.pm.ApplicationInfo
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.ConnectivityManager
 import android.net.Uri
+import android.net.http.SslError
 import android.graphics.Point
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.Message
 import android.os.Handler
 import android.os.Looper
 import android.os.Environment
 import android.util.Log
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.WebResourceResponse
 import android.webkit.DownloadListener
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.HttpAuthHandler
 import android.webkit.WebViewRenderProcess
 import android.webkit.WebViewRenderProcessClient
 import android.webkit.URLUtil
@@ -47,8 +54,21 @@ import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.net.ConnectException
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.NoRouteToHostException
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
 
 @SuppressLint("SetJavaScriptEnabled")
 class MainActivity : AppCompatActivity() {
@@ -61,19 +81,25 @@ class MainActivity : AppCompatActivity() {
     private class ScrollbarTouchBridge {
         data class Bounds(
             val scope: String, val right: Float, val top: Float, val bottom: Float,
-            val viewportWidth: Float, val viewportHeight: Float
+            val viewportWidth: Float, val viewportHeight: Float,
+            // The whole bar: its track (top to bottom) and drawn width.
+            val trackTop: Float, val trackBottom: Float, val barWidth: Float
         )
         @Volatile var bounds: Bounds? = null
 
         @JavascriptInterface
         fun report(scope: String, right: Float, top: Float, bottom: Float,
-                   viewportWidth: Float, viewportHeight: Float) {
+                   viewportWidth: Float, viewportHeight: Float,
+                   trackTop: Float, trackBottom: Float, barWidth: Float) {
             if (scope != "chat" && scope != "root") return
             if (!right.isFinite() || !top.isFinite() || !bottom.isFinite() ||
                 !viewportWidth.isFinite() || !viewportHeight.isFinite() ||
+                !trackTop.isFinite() || !trackBottom.isFinite() || !barWidth.isFinite() ||
                 viewportWidth < 1 || viewportHeight < 1 || bottom <= top ||
-                bottom - top > viewportHeight + 40 || right < 1 || right > viewportWidth + 1) return
-            bounds = Bounds(scope, right, top, bottom, viewportWidth, viewportHeight)
+                bottom - top > viewportHeight + 40 || right < 1 || right > viewportWidth + 1 ||
+                trackBottom <= trackTop || barWidth <= 0 || barWidth > 64) return
+            bounds = Bounds(scope, right, top, bottom, viewportWidth, viewportHeight,
+                trackTop, trackBottom, barWidth)
         }
         @JavascriptInterface
         fun clear() { bounds = null }
@@ -82,7 +108,6 @@ class MainActivity : AppCompatActivity() {
     private var settingsFragment: SettingsFragment? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
-    private val fileChooserResultCode = 1
 
     private lateinit var noPagePinger: NoPagePinger
     private var activityResumed = false
@@ -90,7 +115,52 @@ class MainActivity : AppCompatActivity() {
     private var noPageAssetPageFinished = false
     private var mainFrameLoading = false
     private var recoveryNavigationPending = false
-    private var handingWebViewToRecreatedActivity = false
+    // A switch to the "No Connection" page has been queued (avoids double loads).
+    private var noPageRedirectPending = false
+    // The last main-frame load error, so Android's own error page can be
+    // recognised without having to read its text (scripts may not run there).
+    private var lastMainFrameErrorUrl: String? = null
+    private var lastMainFrameErrorText: String? = null
+    private var lastMainFrameErrorAt = 0L
+    // When the current page finished loading, and whether a "is the server
+    // down?" check is already running (see checkServerAfterResourceFailure).
+    private var pageFinishedAt = 0L
+    // A page request answered with the blank stand-in because the server was
+    // down (see shouldInterceptRequest); its switch to nopage.html is running.
+    @Volatile private var interceptedNoPageUrl: String? = null
+    // The page most recently requested (not its files), so a certificate
+    // error can be told apart from one on a single file of the page.
+    @Volatile private var lastMainFrameRequestUrl: String? = null
+    // The page's last certificate error. Auto-reload pauses for a while if
+    // the same page fails its certificate again right after reloading.
+    private var lastCertErrorUrl: String? = null
+    private var lastCertErrorAt = 0L
+    private var certRecoveryPausedUntil = 0L
+    // Servers that ask for a username and password (see HttpLoginPrompt).
+    private val httpLogin by lazy {
+        HttpLoginPrompt(this, { ip -> isOnThisPhone(ip) || wasOwnAddress(ip) },
+            { lastMainFrameRequestUrl })
+    }
+    // A real, working SillyTavern page is on screen (checked after it loads),
+    // and when the app last left one because the server stopped answering.
+    // Lets the "No Connection" page say SillyTavern may be restarting.
+    private var workingPageShown = false
+    private var lastWorkingAt = 0L
+    // The checker's last result sent to the "No Connection" page (avoids repeats).
+    private var lastPingStatusShown = Int.MIN_VALUE
+    // Every address this phone has had (e.g. its own Wi-Fi IP), so a URL using
+    // one is known to be this phone even after Wi-Fi is turned off.
+    private val ownAddressesSeen: MutableSet<String> =
+        java.util.Collections.synchronizedSet(mutableSetOf())
+    // The page is hidden behind the "No Connection" colour while a failed load
+    // switches to nopage.html, so Android's error page is never seen.
+    private var errorCoverActive = false
+    private val serverCheckInFlight = AtomicBoolean(false)
+    // The WebView outlives this Activity (handed to a recreated one, or
+    // parked after a swipe-away), so onDestroy must not destroy it.
+    private var handingOffWebView = false
+    // Close App was pressed: the process ends once this Activity is gone.
+    private var closingApp = false
 
     // Screen-space IME obstruction; unlike adjustResize, the WebView retains its size.
     private var keyboardIsVisible = false
@@ -118,6 +188,16 @@ class MainActivity : AppCompatActivity() {
         val downloads: BlobDownloaderInterface,
         val selectionAutoScroller: SillyTavernSelectionAutoScroller
     )
+
+    /**
+     * Carries the live WebView (a RetainedBrowser) from an Activity being
+     * recreated (theme change, rotation...) to the new one: ViewModels survive
+     * recreation, so the page's DOM and JavaScript state survive with it.
+     */
+    class WebViewHandoff : ViewModel() {
+        var browser: Any? = null
+    }
+    private val webViewHandoff by lazy { ViewModelProvider(this)[WebViewHandoff::class.java] }
     private var retainedDownloadBridge: BlobDownloaderInterface? = null
     private var selectionAutoScroller: SillyTavernSelectionAutoScroller? = null
     private var findOnPageBar: FindOnPageBar? = null
@@ -127,12 +207,56 @@ class MainActivity : AppCompatActivity() {
         }
 
     companion object {
+        // The live page, parked when the app was swiped away with "Keep page
+        // after swiping away" on. Lives as long as the process (kept running
+        // by Keep Alive); the next MainActivity takes it back.
+        private var parkedBrowser: RetainedBrowser? = null
+
+        // Scroll bar grab zone width (CSS px), measured in from the right edge
+        // of the scroll bar. Used by both the app and the page, so this is the
+        // one number to tune: smaller leaves more room for buttons near the bar,
+        // larger makes the bar easier to grab.
+        private const val SCROLLBAR_GRAB_WIDTH = 20
+        // Extra room (CSS px) above and below the thumb, inside the bar
+        // itself, that still grabs it. Covers small differences between where
+        // the page thinks the thumb is and where Chromium draws it.
+        private const val SCROLLBAR_THUMB_SLACK = 24
         const val EXTRA_RELOAD = "extra_reload"
         private const val TAG = "MainActivity"
         private const val SETTINGS_TAG = "kiTavern_settings_overlay"
         private const val STATE_WEBVIEW = "kiTavern_webview_state"
         private const val STATE_LAST_URL = "kiTavern_last_url"
         private const val NO_PAGE_ASSET_URL = "file:///android_asset/nopage.html"
+        // "SillyTavern may be restarting or shutting down" is shown for this long
+        // after leaving a working page; then the normal reason (see nopage.html).
+        private const val RECENTLY_RUNNING_MS = 60_000L
+        // nopage.html's background colour (#1a1a2e).
+        private const val NO_PAGE_COLOUR = 0xFF1A1A2E.toInt()
+        // Shown for an instant, in nopage.html's colours, while switching to it.
+        private const val BLANK_NO_PAGE_HTML =
+            "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width\">" +
+            "<style>html,body{margin:0;height:100%;background:#1a1a2e}</style></head>" +
+            "<body></body></html>"
+    }
+
+    // The file picker for the page's file uploads.
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val resultCode = result.resultCode
+        val data = result.data
+        val results = if (data == null || resultCode != RESULT_OK) {
+            null
+        } else {
+            data.clipData?.let { clip ->
+                (0 until clip.itemCount)
+                    .mapNotNull { clip.getItemAt(it).uri }
+                    .toTypedArray()
+                    .takeIf { it.isNotEmpty() }
+            } ?: WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+        }
+        filePathCallback?.onReceiveValue(results)
+        filePathCallback = null
     }
 
     private val requestPermissionLauncher = registerForActivityResult(
@@ -165,7 +289,9 @@ class MainActivity : AppCompatActivity() {
         noPagePinger = NoPagePinger(
             targetUrlProvider = { currentNoPageRetryUrl() },
             shouldPing = { shouldPingNoPageTarget() },
-            onSuccessfulPing = { target -> recoverFromNoPageIfIdle(target) }
+            onSuccessfulPing = { target -> recoverFromNoPageIfIdle(target) },
+            onPingStatus = { status -> showPingStatusOnNoPage(status) },
+            isOnPhone = { target -> isOnPhoneTarget(target) }
         )
 
         setupWebView(savedInstanceState)
@@ -178,6 +304,8 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (findOnPageBar?.dismiss() == true) return
+                // Inside Saved Credentials: Back returns to the main settings page.
+                if (settingsFragment?.closeSubPage() == true) return
                 if (settingsFragment != null) closeSettings() else showSettings()
             }
         })
@@ -189,9 +317,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Trial of the Stack Overflow adjustPan + page-side keyboard positioning.
-     * Do not combine it with the old native IME padding/adjustResize behaviour.
-     * We retain edge-to-edge for the existing native Settings presentation.
+     * Keyboard handling: the window pans (adjustPan) and the page places
+     * itself above the keyboard (installKeyboardLift). Don't combine with IME
+     * padding or adjustResize. Edge-to-edge stays, for the settings overlay.
      */
     private fun configureKeyboardInsets() {
         @Suppress("DEPRECATION")
@@ -277,6 +405,9 @@ class MainActivity : AppCompatActivity() {
                 keyboardIsVisible = visible
                 keyboardInsetBottomPx = bottom
                 scheduleKeyboardLiftUpdate()
+                // A hold-and-drag in the chat waits for the keyboard to finish
+                // closing (the chat moves under the finger until then).
+                selectionAutoScroller?.onKeyboardChanged(visible)
             }
 
             // We handle IME occlusion in JavaScript. Tell WebView that this inset
@@ -403,6 +534,201 @@ class MainActivity : AppCompatActivity() {
                     if (changedShell) refreshAnchoredMenus();
                 }
 
+                // Fields outside the chat shell (prompt editors, settings,
+                // popups) aren't moved by the shell resize below. The WebView
+                // isn't resized for the keyboard, so Chromium would scroll the
+                // caret down behind it. So the scroll box around the focused
+                // field ends at the keyboard's top for now, its contents pinned
+                // at their size first (fields that fill a panel must not be
+                // squashed). Restored when the keyboard closes.
+                var fittedEditors = [];
+                var fittedKey = '';
+                var fittedActive = null;
+                function isTextEditor(el) {
+                    if (!el || el.nodeType !== 1) return false;
+                    if (el.tagName === 'TEXTAREA' || el.isContentEditable) return true;
+                    return el.tagName === 'INPUT' &&
+                        /^(text|search|url|email|password|number|tel)?$/i.test(el.type || '');
+                }
+                function remember(el, props) {
+                    var entry = {el: el, values: {}};
+                    for (var i = 0; i < props.length; i++) entry.values[props[i]] = el.style[props[i]];
+                    fittedEditors.push(entry);
+                }
+                function clearEditorFit() {
+                    for (var i = fittedEditors.length - 1; i >= 0; i--) {
+                        var entry = fittedEditors[i];
+                        for (var prop in entry.values) entry.el.style[prop] = entry.values[prop];
+                    }
+                    fittedEditors = [];
+                    fittedKey = '';
+                    fittedActive = null;
+                }
+                function fitInside(active, scroller, usableBottom) {
+                    var sr = scroller.getBoundingClientRect();
+                    var hidden = Math.ceil(sr.bottom - usableBottom);
+                    if (sr.height <= 0 || hidden <= 0 || sr.top >= usableBottom - 48) return false;
+                    // Measure everything before changing anything.
+                    var chain = [];
+                    for (var el = active; el && el !== scroller; el = el.parentElement) {
+                        chain.push({el: el, height: parseFloat(getComputedStyle(el).height)});
+                    }
+                    var scrollerHeight = parseFloat(getComputedStyle(scroller).height);
+                    var fieldHeight = active.getBoundingClientRect().height;
+                    if (!(scrollerHeight > 0)) return false;
+                    for (var i = 0; i < chain.length; i++) {
+                        if (!(chain[i].height > 0)) continue;
+                        remember(chain[i].el, ['minHeight', 'flexShrink']);
+                        chain[i].el.style.minHeight = chain[i].height + 'px';
+                        chain[i].el.style.flexShrink = '0';
+                    }
+                    remember(scroller, ['maxHeight']);
+                    // Computed height follows box-sizing, as max-height does.
+                    scroller.style.maxHeight = Math.max(48, Math.floor(scrollerHeight - hidden)) + 'px';
+                    var after = scroller.getBoundingClientRect();
+                    // A box anchored to the bottom (or centred) does not end
+                    // above the keyboard this way; and the field must keep its size.
+                    if (after.bottom > usableBottom + 1 ||
+                        Math.abs(active.getBoundingClientRect().height - fieldHeight) > 1) {
+                        clearEditorFit();
+                        return false;
+                    }
+                    // If the tapped field is now mostly hidden, bring it up.
+                    var ar = active.getBoundingClientRect();
+                    if (usableBottom - ar.top < Math.min(ar.height, 120)) {
+                        var desiredTop = Math.max(after.top + 8, usableBottom - ar.height - 8);
+                        if (ar.top > desiredTop) scroller.scrollTop += Math.ceil(ar.top - desiredTop);
+                    }
+                    return true;
+                }
+                // Popup windows (SillyTavern's <dialog> popups, e.g. the expanded
+                // editor) are centred, so a scroll box inside them cannot simply
+                // be ended at the keyboard. Instead the window itself is limited
+                // to the space above the keyboard and lifted into it; its text
+                // box then gets shorter, like an ordinary keyboard resize.
+                function fitDialog(dialog, usableBottom) {
+                    var dr = dialog.getBoundingClientRect();
+                    if (dr.height <= 0 || dr.bottom <= usableBottom) return;
+                    var topGap = 4;
+                    var available = Math.floor(usableBottom - topGap);
+                    if (available < 80) return;
+                    remember(dialog, ['maxHeight', 'translate']);
+                    if (dr.height > available) {
+                        var cs = getComputedStyle(dialog);
+                        var frame = cs.boxSizing === 'border-box' ? 0 :
+                            (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) +
+                            (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+                        dialog.style.maxHeight = Math.max(60, available - frame) + 'px';
+                        dr = dialog.getBoundingClientRect();
+                    }
+                    var lift = Math.min(Math.ceil(dr.bottom - usableBottom),
+                        Math.max(0, Math.floor(dr.top - topGap)));
+                    if (lift > 0) dialog.style.translate = '0px ' + (-lift) + 'px';
+                }
+                // Where the caret line is on screen. For a textarea it is
+                // measured with an invisible copy of its text up to the caret.
+                function caretBox(field) {
+                    var fr = field.getBoundingClientRect();
+                    if (field.tagName !== 'TEXTAREA') return {top: fr.top, bottom: fr.bottom};
+                    var end;
+                    try { end = field.selectionEnd; } catch (_) { end = null; }
+                    if (typeof end !== 'number') return null;
+                    var cs = getComputedStyle(field);
+                    var mirror = document.createElement('div');
+                    ['boxSizing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+                     'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+                     'borderTopStyle', 'borderRightStyle', 'borderBottomStyle', 'borderLeftStyle',
+                     'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontVariant',
+                     'letterSpacing', 'lineHeight', 'textTransform', 'wordSpacing', 'textIndent',
+                     'tabSize', 'wordBreak', 'overflowWrap'].forEach(function (prop) {
+                        mirror.style[prop] = cs[prop];
+                    });
+                    mirror.style.position = 'absolute';
+                    mirror.style.visibility = 'hidden';
+                    mirror.style.left = '-10000px';
+                    mirror.style.top = '0';
+                    mirror.style.height = 'auto';
+                    mirror.style.overflow = 'hidden';
+                    mirror.style.whiteSpace = 'pre-wrap';
+                    // The text wraps at the textarea's inner width (without its scrollbar).
+                    mirror.style.boxSizing = 'content-box';
+                    mirror.style.width = Math.max(1, field.clientWidth -
+                        (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0)) + 'px';
+                    mirror.textContent = field.value.slice(0, end);
+                    var marker = document.createElement('span');
+                    marker.textContent = '\u200b';
+                    mirror.appendChild(marker);
+                    document.body.appendChild(mirror);
+                    var top = marker.offsetTop + (parseFloat(cs.borderTopWidth) || 0);
+                    var height = marker.offsetHeight || parseFloat(cs.lineHeight) || 20;
+                    mirror.remove();
+                    return {top: fr.top + top - field.scrollTop,
+                        bottom: fr.top + top + height - field.scrollTop};
+                }
+                // Bring the caret just above the keyboard: by scrolling the box
+                // around the field first (keeps the text where it is), then the
+                // field's own text if that is not enough.
+                function revealCaret(field, scroller, usableBottom) {
+                    var caret = caretBox(field);
+                    if (!caret) return;
+                    var limit = usableBottom - 8;
+                    if (caret.bottom <= limit) return;
+                    if (scroller) {
+                        var room = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+                        var sr = scroller.getBoundingClientRect();
+                        // Never push the caret above the top of the scroll box.
+                        var step = Math.min(Math.ceil(caret.bottom - limit), room,
+                            Math.max(0, Math.floor(caret.top - sr.top - 8)));
+                        if (step > 0) {
+                            scroller.scrollTop += step;
+                            caret.top -= step;
+                            caret.bottom -= step;
+                        }
+                    }
+                    if (caret.bottom > limit && field.tagName === 'TEXTAREA') {
+                        field.scrollTop += Math.ceil(caret.bottom - limit);
+                    }
+                }
+                function scrollBoxWithin(field, outer) {
+                    for (var el = field.parentElement; el; el = el.parentElement) {
+                        if (el.scrollHeight > el.clientHeight + 1 &&
+                            /(auto|scroll|overlay)/.test(getComputedStyle(el).overflowY)) return el;
+                        if (el === outer || el === document.body) break;
+                    }
+                    return null;
+                }
+                function fitFocusedEditor(usableBottom) {
+                    var active = document.activeElement;
+                    var shell = document.getElementById('sheld');
+                    if (!isTextEditor(active) || (shell && shell.contains(active))) {
+                        clearEditorFit();
+                        return;
+                    }
+                    var key = Math.round(usableBottom) + ':' + innerHeight;
+                    if (fittedKey === key && fittedActive === active) return;
+                    clearEditorFit();
+                    var scroller = null;
+                    var dialog = active.closest ? active.closest('dialog') : null;
+                    if (dialog && dialog.open) {
+                        fitDialog(dialog, usableBottom);
+                        scroller = scrollBoxWithin(active, dialog);
+                    } else {
+                        // The nearest scroll box that runs under the keyboard is
+                        // enough: the caret is kept inside it, so above the keyboard.
+                        for (var el = active.parentElement; el && el !== document.body &&
+                                el !== document.documentElement; el = el.parentElement) {
+                            if (!/(auto|scroll|overlay)/.test(getComputedStyle(el).overflowY)) continue;
+                            if (fitInside(active, el, usableBottom)) {
+                                scroller = el;
+                                break;
+                            }
+                        }
+                    }
+                    revealCaret(active, scroller, usableBottom);
+                    fittedActive = active;
+                    fittedKey = key;
+                }
+
                 function positionComposer() {
                     scheduled = false;
                     var input = document.getElementById('send_textarea');
@@ -413,6 +739,7 @@ class MainActivity : AppCompatActivity() {
                     // hiding the keyboard; resetting at blur makes the popup float.
                     if (!bar || !bar.isConnected || hiddenPx <= 0 ||
                         viewHeightPx <= 0) {
+                        clearEditorFit();
                         reset();
                         return;
                     }
@@ -427,6 +754,7 @@ class MainActivity : AppCompatActivity() {
                             window.visualViewport.offsetTop + window.visualViewport.height);
                     }
                     usableBottom -= 10; // small gap above the keyboard
+                    fitFocusedEditor(usableBottom);
 
                     // SillyTavern's chat and composer are flex children of #sheld.
                     // Shrinking their parent makes BOTH fit above the keyboard,
@@ -493,7 +821,14 @@ class MainActivity : AppCompatActivity() {
                 function schedule() {
                     if (scheduled) return;
                     scheduled = true;
-                    window.requestAnimationFrame(positionComposer);
+                    window.requestAnimationFrame(function () {
+                        positionComposer();
+                        // The keyboard's edge or the chat's height may just have
+                        // changed (e.g. the keyboard closing because a long-press
+                        // in the chat took focus out of the chat box): have the
+                        // selection code re-measure its area straight away.
+                        if (window.__kiTavernSelectionReport) window.__kiTavernSelectionReport();
+                    });
                 }
 
                 window.__kiTavernKeyboardLift = {
@@ -501,6 +836,18 @@ class MainActivity : AppCompatActivity() {
                         hiddenPx = Math.max(0, Number(pixels) || 0);
                         viewHeightPx = Math.max(0, Number(height) || 0);
                         schedule();
+                    },
+                    // CSS y of the keyboard's top edge (innerHeight when hidden),
+                    // used to keep selection handles above the keyboard.
+                    visibleBottom: function () {
+                        var pageHeight = window.innerHeight;
+                        if (hiddenPx <= 0 || viewHeightPx <= 0) return pageHeight;
+                        var bottom = pageHeight - hiddenPx * (pageHeight / viewHeightPx);
+                        if (window.visualViewport) {
+                            bottom = Math.min(bottom,
+                                window.visualViewport.offsetTop + window.visualViewport.height);
+                        }
+                        return Math.max(0, bottom - 4);
                     }
                 };
                 document.addEventListener('focusin', schedule, true);
@@ -602,7 +949,8 @@ class MainActivity : AppCompatActivity() {
     private fun setupWebView(savedInstanceState: Bundle?) {
         applyRuntimeSettings()
         val forceReload = intent?.getBooleanExtra(EXTRA_RELOAD, false) == true
-        val retained = lastCustomNonConfigurationInstance as? RetainedBrowser
+        val retained = webViewHandoff.browser as? RetainedBrowser ?: takeParkedBrowser()
+        webViewHandoff.browser = null
         retainedDownloadBridge = retained?.downloads
         val retainedWebView = retained?.view
         webView = createConfiguredWebView(retainedWebView)
@@ -622,7 +970,7 @@ class MainActivity : AppCompatActivity() {
             installKeyboardLift(webView)
             updateChatFocusPolicy(webView)
             installScrollbarDrag(webView)
-            installNativeSelectionBoundaries(webView)
+            installSelectionScript(webView)
         }
 
         // If this is a configuration/recreation hand-off, keep the same WebView object
@@ -632,6 +980,10 @@ class MainActivity : AppCompatActivity() {
             noPageAssetPageFinished = !forceReload && !mainFrameLoading &&
                 isNoPageAssetUrl(retainedWebView.url)
             if (forceReload) webView.loadUrl(KioskPrefs.getUrl(this))
+            else {
+                val retained = webView
+                retained.postDelayed({ replaceAndroidErrorPage(retained) }, 500L)
+            }
             intent?.removeExtra(EXTRA_RELOAD)
             updateNoPagePinger()
             return
@@ -658,7 +1010,12 @@ class MainActivity : AppCompatActivity() {
                 // resume/return-to-app paths never reload the current SillyTavern page.
                 webView.loadUrl(savedUrl ?: KioskPrefs.getUrl(this))
             }
-            else -> Log.d(TAG, "Restored WebView back/forward state at ${webView.url}")
+            else -> {
+                Log.d(TAG, "Restored WebView back/forward state at ${webView.url}")
+                // Saved history can bring back Android's own error page.
+                val restored = webView
+                restored.postDelayed({ replaceAndroidErrorPage(restored) }, 500L)
+            }
         }
 
         // Restoring history may not produce another onPageFinished() callback.
@@ -702,7 +1059,7 @@ class MainActivity : AppCompatActivity() {
         view.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
+            enableWebSqlOnOlderWebViews()
             builtInZoomControls = true
             displayZoomControls = false
             useWideViewPort = true
@@ -719,7 +1076,7 @@ class MainActivity : AppCompatActivity() {
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
-        view.addJavascriptInterface(blobDownloader, "BlobDownloader")
+        view.addJavascriptInterface(blobDownloader, "KiTavernBlobDownloader")
         // Reuse the bridge with retained WebViews (rotation does not re-inject
         // JavaScript interfaces into an already-loaded page).
         val scrollbarBridge = (view.tag as? ScrollbarTouchBridge)
@@ -728,9 +1085,9 @@ class MainActivity : AppCompatActivity() {
                 view.addJavascriptInterface(it, "KiTavernScrollbarTouch")
             }
 
-        // Keep Chromium's built-in text selection and native Android handles.
-        // Only the existing dedicated scrollbar-thumb gesture is intercepted;
-        // every other touch/long press goes directly to WebView.
+        // Chromium keeps its own text selection and markers. Intercepted here:
+        // the scroll bar thumb drag, and the hold-and-drag moves the selection
+        // assist takes over. Everything else goes straight to the WebView.
         var nativeScrollbarTouch = false
         var nativeScrollbarPointerId = -1
         var nativeScrollbarY = 0f
@@ -761,15 +1118,26 @@ class MainActivity : AppCompatActivity() {
                 null
             )
         }
-        fun thumbPress(event: MotionEvent): ScrollbarTouchBridge.Bounds? {
+        // A press in the scroll bar itself, but well away from the thumb.
+        // Swallowed whole, so Chromium can't start its own (uncoloured, stiff)
+        // drag or page jump from there.
+        var scrollbarSwallow = false
+        // ACTION_DOWN on the scroll bar: THUMB starts our (blue) drag, STRIP is
+        // swallowed, null is anything else (goes to the page as normal).
+        fun thumbPress(event: MotionEvent): Pair<ScrollbarTouchBridge.Bounds, Boolean>? {
             if (!UrlValidator.isValid(view.url) || view.width <= 0 || view.height <= 0) return null
-            val bounds = scrollbarBridge.bounds ?: return null
-            val x = event.x * bounds.viewportWidth / view.width
-            val y = event.y * bounds.viewportHeight / view.height
-            return bounds.takeIf {
-                x >= it.right - 32f && x <= it.right + 3f &&
-                    y >= it.top && y <= it.bottom
-            }
+            val b = scrollbarBridge.bounds ?: return null
+            val x = event.x * b.viewportWidth / view.width
+            val y = event.y * b.viewportHeight / view.height
+            // On the thumb (b.top..b.bottom already include its tolerance),
+            // anywhere from the grab zone's left edge to the screen's right edge.
+            if (x >= b.right - SCROLLBAR_GRAB_WIDTH && y >= b.top && y <= b.bottom) return b to true
+            val inBar = x >= b.right - b.barWidth - 2f && x <= b.right + 3f &&
+                y >= b.trackTop && y <= b.trackBottom
+            if (!inBar) return null
+            // In the bar itself and close to the thumb: still grabs it.
+            if (y >= b.top - SCROLLBAR_THUMB_SLACK && y <= b.bottom + SCROLLBAR_THUMB_SLACK) return b to true
+            return b to false
         }
         view.setOnTouchListener { _, event ->
             // Intercept at the Android View boundary *before* Chromium can claim
@@ -802,8 +1170,19 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@setOnTouchListener true
             }
+            if (scrollbarSwallow) {
+                if (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL) scrollbarSwallow = false
+                return@setOnTouchListener true
+            }
             if (event.actionMasked == MotionEvent.ACTION_DOWN && event.pointerCount == 1) {
-                val hit = thumbPress(event)
+                val press = thumbPress(event)
+                if (press != null && !press.second) {
+                    scrollbarSwallow = true
+                    view.flingScroll(0, 0)
+                    return@setOnTouchListener true
+                }
+                val hit = press?.first
                 if (hit != null) {
                     nativeScrollbarTouch = true
                     nativeScrollbarPointerId = event.getPointerId(0)
@@ -821,10 +1200,63 @@ class MainActivity : AppCompatActivity() {
                     return@setOnTouchListener true
                 }
             }
-            false // Let WebView/Chromium own native selection, editing and scrolling.
+            // Hold-and-drag selection: true for events the selection assist
+            // takes over (held back, or forwarded with a clamped position).
+            val forwarded = selectionAutoScroller?.onWebViewTouch(event) == true
+            if (event.actionMasked == MotionEvent.ACTION_UP ||
+                event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                // Selection handles appear when a long press lifts.
+                selectionAutoScroller?.onWebViewTouchEnded()
+            }
+            forwarded // Otherwise WebView/Chromium owns selection, editing and scrolling.
         }
 
         view.webViewClient = object : WebViewClient() {
+            /**
+             * Runs on a background thread, before a page is requested. If the
+             * server definitely refuses or cannot be reached, answer with a
+             * blank page in the "No Connection" colours and switch to
+             * nopage.html, so Android's own error page is never drawn (no
+             * flicker, and it can never get stuck on screen). A slow server
+             * is left to load normally.
+             */
+            override fun shouldInterceptRequest(
+                view: WebView?, request: WebResourceRequest?
+            ): WebResourceResponse? {
+                if (view == null || request == null || !request.isForMainFrame ||
+                    !request.method.equals("GET", ignoreCase = true)) return null
+                val url = request.url
+                lastMainFrameRequestUrl = url.toString()
+                val scheme = url.scheme?.lowercase()
+                if (scheme != "http" && scheme != "https") return null
+                val host = url.host ?: return null
+                // A server on this phone works offline and answers instantly; a
+                // hosted one needs the phone online and gets more time to answer.
+                val onPhone = isOnThisPhone(host)
+                val error = when {
+                    // The phone's own Wi-Fi address, but Wi-Fi is now off: it no
+                    // longer exists, so nothing can answer on it.
+                    !onPhone && wasOwnAddress(host) -> "net::ERR_KT_OWN_ADDRESS_OFFLINE"
+                    !onPhone && !phoneHasNetwork() -> "net::ERR_INTERNET_DISCONNECTED"
+                    // Through a proxy, a direct check says nothing: let Android load.
+                    !onPhone && systemProxyInUse() -> null
+                    else -> quickConnectFailure(host, effectivePort(url),
+                        timeoutMs = if (onPhone) 1_500 else 5_000,
+                        timeoutMeansDown = !onPhone)
+                } ?: return null
+                val failedUrl = url.toString()
+                interceptedNoPageUrl = failedUrl
+                Log.i(TAG, "Server unreachable ($error) for $failedUrl; showing No Connection page")
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) showNoPage(view, failedUrl, error, force = true)
+                }
+                return WebResourceResponse(
+                    "text/html", "utf-8", 200, "OK",
+                    mapOf("Cache-Control" to "no-store"),
+                    ByteArrayInputStream(BLANK_NO_PAGE_HTML.toByteArray(Charsets.UTF_8))
+                )
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val navigation = request ?: return false
                 val requestedUrl = navigation.url.toString()
@@ -861,6 +1293,12 @@ class MainActivity : AppCompatActivity() {
                 mainFrameLoading = true
                 recoveryNavigationPending = false
                 noPageAssetPageFinished = false
+                if (isNoPageAssetUrl(url)) {
+                    noPageRedirectPending = false
+                    interceptedNoPageUrl = null
+                    workingPageShown = false
+                    lastPingStatusShown = Int.MIN_VALUE
+                }
                 updateNoPagePinger()
             }
 
@@ -871,13 +1309,35 @@ class MainActivity : AppCompatActivity() {
                     installKeyboardLift(view)
                     updateChatFocusPolicy(view)
                     installScrollbarDrag(view)
-                    installNativeSelectionBoundaries(view)
+                    installSelectionScript(view)
                     installDebugHeartbeat(view)
                 }
                 mainFrameLoading = false
                 recoveryNavigationPending = false
                 noPageAssetPageFinished = isNoPageAssetUrl(url ?: view?.url)
+                if (UrlValidator.isValid(view?.url)) pageFinishedAt = SystemClock.uptimeMillis()
                 updateNoPagePinger()
+                if (view != null) {
+                    // A page that just failed to load has finished as Android's
+                    // own error page: replace it, even if a redirect was tried.
+                    if (!replaceRecentErrorPage(view)) replaceAndroidErrorPage(view)
+                    noteWorkingPage(view)
+                    if (isNoPageAssetUrl(view.url)) uncoverWhenDrawn(view)
+                    httpLogin.onPageFinished(view.url)
+                }
+            }
+
+            // The server asks for a username and password before showing
+            // anything: log in with a saved login, or ask (see HttpLoginPrompt).
+            override fun onReceivedHttpAuthRequest(
+                view: WebView?, handler: HttpAuthHandler?, host: String?, realm: String?
+            ) {
+                // No screen to ask on (the page is parked or being handed over).
+                if (view == null || handler == null || host.isNullOrBlank() || isDestroyed) {
+                    handler?.cancel()
+                    return
+                }
+                httpLogin.onAuthRequest(view, handler, host)
             }
 
             override fun onReceivedError(
@@ -886,12 +1346,94 @@ class MainActivity : AppCompatActivity() {
                 error: WebResourceError?
             ) {
                 super.onReceivedError(view, request, error)
-                // Subresource failures must not replace the entire page with nopage.html.
-                if (request?.isForMainFrame != true) return
+                // A single failed file must not replace the page with nopage.html,
+                // but if the server itself went down while the page was loading,
+                // the page is broken: confirm that, then show nopage.html.
+                if (request?.isForMainFrame != true) {
+                    if (view != null && request != null) {
+                        checkServerAfterResourceFailure(view, request.url,
+                            error?.description?.toString())
+                    }
+                    return
+                }
 
                 val failedUrl = request.url.toString()
-                val encodedUrl = URLEncoder.encode(failedUrl, Charsets.UTF_8.name())
-                view?.loadUrl("$NO_PAGE_ASSET_URL?url=$encodedUrl")
+                val errorText = error?.description?.toString()
+                // Already switching to the "No Connection" page for a certificate
+                // error on this page: keep that (more useful) message.
+                val certUrl = lastCertErrorUrl
+                if (certUrl != null && sameUrl(certUrl, failedUrl) &&
+                    SystemClock.uptimeMillis() - lastCertErrorAt < 3_000L) return
+                lastMainFrameErrorUrl = failedUrl
+                lastMainFrameErrorText = errorText
+                lastMainFrameErrorAt = SystemClock.uptimeMillis()
+                if (view != null) {
+                    coverErrorPage(view)
+                    showNoPage(view, failedUrl, errorText)
+                    // Safety net: if Android's error page still won the race,
+                    // replace it shortly after.
+                    view.postDelayed({ replaceRecentErrorPage(view) }, 800L)
+                }
+            }
+
+            // Hosted servers: while SillyTavern is starting, stopping or cut off
+            // behind a proxy (Cloudflare, nginx...), the proxy answers with its
+            // own error page (502/503/504, Cloudflare 520-524 and 530). Show the
+            // "No Connection" page instead, which explains it and loads
+            // SillyTavern once it answers properly.
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (view == null || request?.isForMainFrame != true) return
+                val status = errorResponse?.statusCode ?: return
+                if (status == 401) httpLogin.onPageUnauthorized()
+                if (isProxyNotReady(status)) {
+                    coverErrorPage(view)
+                    showNoPage(view, request.url.toString(), "HTTP $status")
+                }
+            }
+
+            /**
+             * The server's security certificate isn't trusted (self-signed,
+             * expired, wrong address...). The connection is always refused, as
+             * Android does by default; never bypassed. If it was the page
+             * itself, show the "No Connection" page saying why. It reloads by
+             * itself once the certificate is valid.
+             */
+            override fun onReceivedSslError(
+                view: WebView?, handler: SslErrorHandler?, error: SslError?
+            ) {
+                handler?.cancel()
+                if (view == null || error == null) return
+                val failedUrl = error.url ?: return
+                val isPage = lastMainFrameRequestUrl?.let { sameUrl(it, failedUrl) } == true ||
+                    view.url?.let { sameUrl(it, failedUrl) } == true
+                if (!isPage) return // one file of the page: just blocked
+                val code = when (error.primaryError) {
+                    SslError.SSL_UNTRUSTED -> "net::ERR_CERT_AUTHORITY_INVALID"
+                    SslError.SSL_IDMISMATCH -> "net::ERR_CERT_COMMON_NAME_INVALID"
+                    SslError.SSL_EXPIRED, SslError.SSL_NOTYETVALID,
+                    SslError.SSL_DATE_INVALID -> "net::ERR_CERT_DATE_INVALID"
+                    else -> "net::ERR_CERT_INVALID"
+                }
+                val now = SystemClock.uptimeMillis()
+                // Failed again straight after reloading: the app's check and the
+                // page disagree about this certificate, so don't keep reloading.
+                val previous = lastCertErrorUrl
+                if (previous != null && sameUrl(previous, failedUrl) &&
+                    now - lastCertErrorAt < 10_000L) {
+                    certRecoveryPausedUntil = now + 30_000L
+                }
+                lastCertErrorUrl = failedUrl
+                lastCertErrorAt = now
+                lastMainFrameErrorUrl = failedUrl
+                lastMainFrameErrorText = code
+                lastMainFrameErrorAt = now
+                Log.i(TAG, "Certificate error ($code) for $failedUrl; showing No Connection page")
+                showNoPage(view, failedUrl, code, force = true)
             }
 
             override fun onRenderProcessGone(
@@ -1012,7 +1554,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 return try {
-                    startActivityForResult(chooserIntent, fileChooserResultCode)
+                    fileChooserLauncher.launch(chooserIntent)
                     true
                 } catch (e: Exception) {
                     Log.e(TAG, "Unable to open file chooser", e)
@@ -1091,7 +1633,7 @@ class MainActivity : AppCompatActivity() {
                     addRequestHeader("User-Agent", userAgent)
                     setDescription("Downloading...")
                     setTitle(fileName)
-                    allowScanningByMediaScanner()
+                    scanWithMediaScannerOnOlderAndroid()
                     setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                     setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
                 }
@@ -1118,6 +1660,8 @@ class MainActivity : AppCompatActivity() {
             ?: KioskPrefs.getUrl(this)
 
         (deadWebView.parent as? ViewGroup)?.removeView(deadWebView)
+        // Parked page lost: the next open starts a new one.
+        if (parkedBrowser?.view === deadWebView) parkedBrowser = null
         // A terminated renderer cannot finish its active Blob transfers.
         retainedDownloadBridge?.cancelAllDownloads()
         try {
@@ -1145,7 +1689,7 @@ class MainActivity : AppCompatActivity() {
         targetView?.evaluateJavascript(
             """
             (function() {
-                var blob = window.__blobRegistry && window.__blobRegistry[$quotedUrl];
+                var blob = window.__kiTavernBlobRegistry && window.__kiTavernBlobRegistry[$quotedUrl];
                 function saveBlob(b) {
                     if (window.__kiTavernSaveBlob) window.__kiTavernSaveBlob(b, 'download');
                 }
@@ -1179,34 +1723,34 @@ class MainActivity : AppCompatActivity() {
     private fun injectBlobInterceptor(targetView: WebView) {
         val js = """
             (function() {
-                if (window.__blobInterceptorInstalled) return;
-                window.__blobInterceptorInstalled = true;
-                window.__blobRegistry = window.__blobRegistry || {};
+                if (window.__kiTavernBlobInterceptorInstalled) return;
+                window.__kiTavernBlobInterceptorInstalled = true;
+                window.__kiTavernBlobRegistry = window.__kiTavernBlobRegistry || {};
 
                 var create = URL.createObjectURL;
                 URL.createObjectURL = function(blob) {
                     var url = create.call(this, blob);
-                    window.__blobRegistry[url] = blob;
+                    window.__kiTavernBlobRegistry[url] = blob;
                     return url;
                 };
                 var revoke = URL.revokeObjectURL;
                 URL.revokeObjectURL = function(url) {
-                    delete window.__blobRegistry[url];
+                    delete window.__kiTavernBlobRegistry[url];
                     return revoke.call(this, url);
                 };
 
                 // Stream Blob slices across the bridge. Do not materialize the whole
                 // file as a Base64 string in JavaScript and again in Kotlin.
                 window.__kiTavernSaveBlob = function(blob, filename) {
-                    var token = BlobDownloader.beginDownload(blob.type || 'application/octet-stream',
+                    var token = KiTavernBlobDownloader.beginDownload(blob.type || 'application/octet-stream',
                         filename || 'download');
                     if (!token) return;
                     var offset = 0;
                     var chunkSize = 192 * 1024;
-                    function abort() { BlobDownloader.cancelDownload(token); }
+                    function abort() { KiTavernBlobDownloader.cancelDownload(token); }
                     function next() {
                         if (offset >= blob.size) {
-                            BlobDownloader.finishDownload(token);
+                            KiTavernBlobDownloader.finishDownload(token);
                             return;
                         }
                         var slice = blob.slice(offset, offset + chunkSize);
@@ -1214,7 +1758,7 @@ class MainActivity : AppCompatActivity() {
                         reader.onload = function() {
                             var result = reader.result || '';
                             var separator = result.indexOf(',');
-                            if (separator < 0 || !BlobDownloader.appendChunk(token,
+                            if (separator < 0 || !KiTavernBlobDownloader.appendChunk(token,
                                     result.substring(separator + 1))) {
                                 abort();
                                 return;
@@ -1232,7 +1776,7 @@ class MainActivity : AppCompatActivity() {
                 function interceptDownload(element) {
                     var href = element.getAttribute('href');
                     if (!href || href.indexOf('blob:') !== 0) return false;
-                    var blob = window.__blobRegistry[href];
+                    var blob = window.__kiTavernBlobRegistry[href];
                     var filename = element.getAttribute('download') || 'download';
                     function saveBlob(b) { window.__kiTavernSaveBlob(b, filename); }
                     if (blob) saveBlob(blob);
@@ -1301,10 +1845,13 @@ class MainActivity : AppCompatActivity() {
                     if (!track) { bridge.clear(); return; }
                     var thumb = thumbGeometry(track);
                     var tolerance = thumbVerticalTolerance(track, thumb);
+                    var barWidth = parseFloat(getComputedStyle(track.el,
+                        '::-webkit-scrollbar').width) || 12;
                     bridge.report(track.isRoot ? 'root' : 'chat', track.right,
                         thumb.top - tolerance,
                         thumb.top + thumb.height + tolerance,
-                        innerWidth, innerHeight);
+                        innerWidth, innerHeight,
+                        track.top, track.top + track.height, barWidth);
                 }
                 function scheduleNativeGeometry() {
                     if (!nativeGeometryFrame)
@@ -1327,9 +1874,8 @@ class MainActivity : AppCompatActivity() {
                     '}';
                 (document.head || document.documentElement).appendChild(style);
 
-                // Colour the actual scrollbar thumb when pressed, without overlays.
-                // Preserve its existing
-                // transparent border/shape so it does not appear to get wider.
+                // Colour the actual thumb while pressed, without overlays, keeping
+                // its transparent border/shape so it doesn't look wider.
                 var pressedClass = '__kiTavernScrollbarPressed';
                 var pressedStyle = document.createElement('style');
                 pressedStyle.textContent =
@@ -1353,7 +1899,7 @@ class MainActivity : AppCompatActivity() {
 
                 // A wide horizontal tolerance remains useful on touchscreens, but
                 // a drag must start ON THE THUMB, never elsewhere in its track.
-                var grabZoneWidth = 32;
+                var grabZoneWidth = $SCROLLBAR_GRAB_WIDTH; // set in Kotlin (SCROLLBAR_GRAB_WIDTH)
                 // Tiny thumbs get more vertical grab tolerance; large thumbs
                 // are already easy to hit and get almost none.
                 function thumbVerticalTolerance(track, thumb) {
@@ -1645,14 +2191,14 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /** CSS-only boundaries; Android WebView owns all selection handles and gestures. */
-    private fun installNativeSelectionBoundaries(target: WebView) {
+    /** Injects the selection assist script (see SillyTavernSelectionAutoScroller). */
+    private fun installSelectionScript(target: WebView) {
         if (!UrlValidator.isValid(target.url)) return
         try {
             selectionAutoScroller?.onPageReady()
             val script = assets.open("native_selection_boundaries.js").bufferedReader().use { it.readText() }
             target.evaluateJavascript(script) { result ->
-                if (diagnosticsEnabled) Log.d(TAG, "Native selection boundary CSS: $result")
+                if (diagnosticsEnabled) Log.d(TAG, "Selection script: $result")
             }
         } catch (e: Exception) {
             Log.e(TAG, "Could not install native selection boundaries", e)
@@ -1692,6 +2238,315 @@ class MainActivity : AppCompatActivity() {
         else -> ""
     }
 
+    /**
+     * Shows the app's own "No Connection" page instead of Android's built-in
+     * error page. Posted, not run inside the error callback: WebView commits its
+     * own error page after onReceivedError returns, and a load started inside
+     * the callback could lose to it. error: e.g. "net::ERR_CONNECTION_REFUSED".
+     * force: Android's error page is known to be showing, so go ahead even if
+     * an earlier redirect is still marked as pending (it evidently lost).
+     */
+    private fun showNoPage(view: WebView, failedUrl: String, error: String?,
+                           force: Boolean = false) {
+        if ((noPageRedirectPending && !force) || isNoPageAssetUrl(failedUrl)) return
+        noPageRedirectPending = true
+        if (force) coverErrorPage(view)
+        // Leaving a working SillyTavern page: it was running until just now.
+        val now = System.currentTimeMillis()
+        if (workingPageShown) lastWorkingAt = now
+        val recentlyRunning = lastWorkingAt > 0 && now - lastWorkingAt < RECENTLY_RUNNING_MS
+        val target = buildString {
+            append(NO_PAGE_ASSET_URL)
+            append("?url=").append(URLEncoder.encode(failedUrl, Charsets.UTF_8.name()))
+            if (!error.isNullOrBlank()) {
+                append("&error=").append(URLEncoder.encode(error, Charsets.UTF_8.name()))
+            }
+            if (recentlyRunning) append("&since=").append(lastWorkingAt)
+        }
+        view.post {
+            try {
+                if (!isNoPageAssetUrl(view.url)) view.loadUrl(target)
+            } finally {
+                // Cleared again by onPageStarted for the page; this is only a fallback.
+                view.postDelayed({ noPageRedirectPending = false }, 2_000L)
+            }
+        }
+    }
+
+    /**
+     * Backstop: if Android's own error page is showing anyway (it lost a race,
+     * or came back from saved history), swap it for the "No Connection" page.
+     * Android's error page is tiny and states a net::ERR_ code; SillyTavern's
+     * pages are far larger, so they can never match.
+     */
+    private fun replaceAndroidErrorPage(view: WebView) {
+        val shownUrl = view.url
+        if (shownUrl.isNullOrBlank() || isNoPageAssetUrl(shownUrl) ||
+            !(shownUrl.startsWith("http://", true) || shownUrl.startsWith("https://", true))) return
+        view.evaluateJavascript(
+            """
+            (function () {
+                try {
+                    var b = document.body;
+                    if (!b || document.getElementsByTagName('*').length > 40) return '';
+                    var m = (b.innerText || '').match(/net::ERR_[A-Z0-9_]+/);
+                    return m ? m[0] : '';
+                } catch (e) { return ''; }
+            })();
+            """.trimIndent()
+        ) { result ->
+            val code = result?.trim()?.removeSurrounding("\"").orEmpty()
+            if (code.startsWith("net::ERR_") && view.url == shownUrl) {
+                Log.i(TAG, "Android error page detected ($code); showing No Connection page")
+                showNoPage(view, shownUrl, code, force = true)
+            }
+        }
+    }
+
+    /**
+     * If the page now showing is one that failed to load in the last few
+     * seconds, check whether it is Android's own error page and, if so, show
+     * ours instead. Returns true when it started that check.
+     * A real page (SillyTavern, its login page) runs scripts and has many
+     * elements; Android's error page blocks scripts or has only a handful.
+     * So the same address loading successfully later is never replaced.
+     */
+    private fun replaceRecentErrorPage(view: WebView): Boolean {
+        val failedUrl = lastMainFrameErrorUrl ?: return false
+        val shownUrl = view.url
+        if (shownUrl.isNullOrBlank() || isNoPageAssetUrl(shownUrl)) return false
+        if (shownUrl == interceptedNoPageUrl) return true // blank stand-in: already switching
+        if (SystemClock.uptimeMillis() - lastMainFrameErrorAt > 15_000L) return false
+        if (!sameUrl(shownUrl, failedUrl)) return false
+        // Only judge a page that has finished loading, never one mid-load
+        // (e.g. SillyTavern coming back while it is still starting to appear).
+        if (mainFrameLoading || recoveryNavigationPending || view.progress < 100) return false
+        view.evaluateJavascript(
+            "(function(){try{return document.getElementsByTagName('*').length;}" +
+                "catch(e){return 0;}})();"
+        ) { result ->
+            val elements = result?.trim()?.toIntOrNull() // null: scripts didn't run
+            if ((elements == null || elements <= 40) && view.url == shownUrl &&
+                !isNoPageAssetUrl(view.url) && !mainFrameLoading && view.progress >= 100) {
+                Log.i(TAG, "Android error page still showing for $failedUrl; showing No Connection page")
+                showNoPage(view, failedUrl, lastMainFrameErrorText, force = true)
+            }
+        }
+        return true
+    }
+
+    /**
+     * A file of the current page failed while the page was loading or had
+     * just loaded (its scripts, styles or start-up requests). If it came
+     * from the page's own server, check whether that server is actually
+     * down; only then switch to the "No Connection" page. Any answer from
+     * the server, even an error, means it is up, so a missing file never
+     * throws you off a working page. Pages that loaded long ago are left alone.
+     */
+    private fun checkServerAfterResourceFailure(view: WebView, resource: Uri, error: String?) {
+        val pageUrl = view.url ?: return
+        if (!UrlValidator.isValid(pageUrl) || isNoPageAssetUrl(pageUrl)) return
+        val loading = mainFrameLoading || view.progress < 100 ||
+            SystemClock.uptimeMillis() - pageFinishedAt < 15_000L
+        if (!loading) return
+        val page = try { Uri.parse(pageUrl) } catch (_: Exception) { return }
+        if (!resource.scheme.equals(page.scheme, ignoreCase = true) ||
+            !resource.host.equals(page.host, ignoreCase = true) ||
+            effectivePort(resource) != effectivePort(page)) return
+        if (!serverCheckInFlight.compareAndSet(false, true)) return
+        val probe = "${page.scheme}://${page.encodedAuthority}/"
+        Thread({
+            val serverDown = try {
+                val connection = URL(probe).openConnection() as HttpURLConnection
+                try {
+                    connection.requestMethod = "HEAD"
+                    connection.connectTimeout = 1_500
+                    connection.readTimeout = 1_500
+                    connection.useCaches = false
+                    connection.responseCode
+                    false
+                } finally {
+                    connection.disconnect()
+                }
+            } catch (_: Exception) {
+                true
+            }
+            runOnUiThread {
+                serverCheckInFlight.set(false)
+                if (serverDown && !isFinishing && !isDestroyed &&
+                    view.url == pageUrl && !isNoPageAssetUrl(view.url)) {
+                    Log.i(TAG, "Server went down while $pageUrl was loading; showing No Connection page")
+                    showNoPage(view, pageUrl, error ?: "net::ERR_CONNECTION_REFUSED", force = true)
+                }
+            }
+        }, "kiTavern-server-check").apply { isDaemon = true }.start()
+    }
+
+    private fun effectivePort(uri: Uri): Int = when {
+        uri.port != -1 -> uri.port
+        uri.scheme.equals("https", ignoreCase = true) -> 443
+        else -> 80
+    }
+
+    /**
+     * A quick TCP connection attempt to the server (background thread only).
+     * Returns the Chromium-style error for a definite failure, or null when the
+     * server accepted. No answer within timeoutMs counts as down only when
+     * timeoutMeansDown (a hosted server); otherwise the normal load decides.
+     */
+    private fun quickConnectFailure(host: String, port: Int, timeoutMs: Int,
+                                    timeoutMeansDown: Boolean): String? = try {
+        Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
+        null
+    } catch (_: SocketTimeoutException) {
+        if (timeoutMeansDown) "net::ERR_CONNECTION_TIMED_OUT" else null
+    } catch (_: UnknownHostException) {
+        "net::ERR_NAME_NOT_RESOLVED"
+    } catch (_: NoRouteToHostException) {
+        "net::ERR_ADDRESS_UNREACHABLE"
+    } catch (e: ConnectException) {
+        // "Network is unreachable" (ENETUNREACH) vs a refused connection.
+        if (e.message?.contains("unreachable", ignoreCase = true) == true)
+            "net::ERR_ADDRESS_UNREACHABLE" else "net::ERR_CONNECTION_REFUSED"
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * After a page loads, confirm it is a real SillyTavern page (scripts run,
+     * many elements) rather than an error page or the blank stand-in.
+     */
+    private fun noteWorkingPage(view: WebView) {
+        val shownUrl = view.url
+        if (!UrlValidator.isValid(shownUrl) || shownUrl == interceptedNoPageUrl) return
+        view.evaluateJavascript(
+            "(function(){try{return document.getElementsByTagName('*').length;}" +
+                "catch(e){return 0;}})();"
+        ) { result ->
+            val elements = result?.trim()?.toIntOrNull() ?: 0
+            if (elements > 40 && view.url == shownUrl) workingPageShown = true
+        }
+    }
+
+    /**
+     * Passes the checker's result to the "No Connection" page, when it changes:
+     * the server's answer, and whether this phone has a network at all (always
+     * "yes" for a server on the phone itself, which works offline).
+     */
+    private fun showPingStatusOnNoPage(status: Int) {
+        if (!::webView.isInitialized || !isNoPageAssetUrl(webView.url)) return
+        val host = try { Uri.parse(currentNoPageRetryUrl()).host } catch (_: Exception) { null }
+        val online = (host != null && (isOnThisPhone(host) || wasOwnAddress(host))) ||
+            phoneHasNetwork()
+        val key = if (online) status else -status - 1000 // one number per (status, online)
+        if (key == lastPingStatusShown) return
+        lastPingStatusShown = key
+        webView.evaluateJavascript(
+            "window.__kiTavernNoPageStatus && window.__kiTavernNoPageStatus($status,$online);", null
+        )
+    }
+
+    /** Hides the page area (in nopage.html's colour) until nopage.html is drawn. */
+    private fun coverErrorPage(view: WebView) {
+        if (errorCoverActive || isNoPageAssetUrl(view.url)) return
+        errorCoverActive = true
+        (view.parent as? View)?.setBackgroundColor(NO_PAGE_COLOUR)
+        view.alpha = 0f
+        // Never leave the page hidden if the switch somehow doesn't happen.
+        view.postDelayed({ uncoverErrorPage(view) }, 3_000L)
+    }
+
+    private fun uncoverErrorPage(view: WebView) {
+        if (!errorCoverActive) return
+        errorCoverActive = false
+        view.alpha = 1f
+    }
+
+    // Reveal only once nopage.html's first frame is ready to be shown.
+    private fun uncoverWhenDrawn(view: WebView) {
+        if (!errorCoverActive) return
+        try {
+            view.postVisualStateCallback(SystemClock.uptimeMillis(),
+                object : WebView.VisualStateCallback() {
+                    override fun onComplete(requestId: Long) { uncoverErrorPage(view) }
+                })
+        } catch (_: Exception) {
+            uncoverErrorPage(view)
+        }
+    }
+
+    /**
+     * On this phone: localhost / 127.x.x.x / ::1 / 0.0.0.0, or one of the
+     * phone's own current addresses (such as its Wi-Fi IP). Only IP addresses
+     * are compared, so no name lookups happen here.
+     */
+    private fun isOnThisPhone(host: String): Boolean {
+        if (isLoopbackHost(host)) return true
+        val h = host.trim('[', ']').lowercase()
+        if (!looksLikeIpAddress(h)) return false
+        val own = currentOwnAddresses()
+        ownAddressesSeen.addAll(own)
+        return h in own
+    }
+
+    // An address this phone used to have but no longer does (Wi-Fi now off).
+    private fun wasOwnAddress(host: String): Boolean {
+        val h = host.trim('[', ']').lowercase()
+        return looksLikeIpAddress(h) && h in ownAddressesSeen && h !in currentOwnAddresses()
+    }
+
+    private fun looksLikeIpAddress(h: String): Boolean =
+        h.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) || (h.contains(':') && !h.contains('.'))
+
+    // Re-read at most every 2 seconds (the checker asks several times a second).
+    @Volatile private var ownAddressCache: Pair<Long, Set<String>>? = null
+
+    private fun currentOwnAddresses(): Set<String> {
+        val now = SystemClock.uptimeMillis()
+        ownAddressCache?.let { (at, set) -> if (now - at < 2_000L) return set }
+        val fresh = try {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .flatMap { it.inetAddresses.toList() }
+                .mapNotNull { it.hostAddress?.substringBefore('%')?.lowercase() }
+                .toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+        ownAddressCache = now to fresh
+        return fresh
+    }
+
+    // A proxy set for the phone (manual proxy or PAC file) carries the app's
+    // traffic; the direct connection check would bypass it, so it's skipped.
+    private fun systemProxyInUse(): Boolean {
+        if (!System.getProperty("http.proxyHost").isNullOrBlank()) return true
+        val proxy = try {
+            getSystemService(ConnectivityManager::class.java)?.defaultProxy
+        } catch (_: Exception) { null } ?: return false
+        return !proxy.host.isNullOrBlank() || proxy.pacFileUrl?.let { it != Uri.EMPTY } == true
+    }
+
+    // A proxy's "SillyTavern behind me isn't answering" codes.
+    private fun isProxyNotReady(status: Int): Boolean =
+        status in 502..504 || status in 520..524 || status == 530
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val h = host.trim('[', ']').lowercase()
+        return h == "localhost" || h.startsWith("127.") || h == "::1" || h == "0.0.0.0"
+    }
+
+    // False only when the phone has no network at all (aeroplane mode, no Wi-Fi
+    // and no mobile data). Wi-Fi without internet still counts: a server on
+    // the same Wi-Fi works then.
+    private fun phoneHasNetwork(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        return try { cm.activeNetwork != null } catch (_: Exception) { true }
+    }
+
+    // Treat "http://host:8000" and "http://host:8000/" as the same page.
+    private fun sameUrl(a: String, b: String): Boolean =
+        a.trimEnd('/').equals(b.trimEnd('/'), ignoreCase = true)
+
     private fun isNoPageAssetUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
         return try {
@@ -1721,19 +2576,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Check the server whenever the app is on screen, the settings pane is
+     * closed, and the page actually showing is the fully loaded "No
+     * Connection" page. Decided from what is on screen now, not from the
+     * order page-load events arrived in.
+     */
     private fun shouldPingNoPageTarget(): Boolean {
         return activityResumed &&
-            activityHasWindowFocus &&
             settingsFragment == null &&
             !isFinishing &&
             !isDestroyed &&
-            noPageAssetPageFinished &&
-            !mainFrameLoading &&
             !recoveryNavigationPending &&
             ::webView.isInitialized &&
             webView.isAttachedToWindow &&
             webView.progress >= 100 &&
-            isNoPageAssetUrl(webView.url)
+            isNoPageAssetUrl(webView.url) &&
+            SystemClock.uptimeMillis() >= certRecoveryPausedUntil
+    }
+
+    // The checker's target is SillyTavern on this phone (fast checks), rather
+    // than a hosted server (slower checks that allow for mobile data).
+    private fun isOnPhoneTarget(target: String): Boolean {
+        val host = try { Uri.parse(target).host } catch (_: Exception) { null } ?: return false
+        return isOnThisPhone(host) || wasOwnAddress(host)
     }
 
     /** Runs on the UI thread, after an HTTP 2xx/3xx ping finishes. */
@@ -1744,7 +2610,7 @@ class MainActivity : AppCompatActivity() {
 
         recoveryNavigationPending = true // close the race before issuing loadUrl()
         noPageAssetPageFinished = false
-        updateNoPagePinger() // cancels the ticker and invalidates queued callbacks
+        updateNoPagePinger() // recoveryNavigationPending now blocks further pings
         try {
             Log.i(TAG, "Fallback page online again; retrying original website URL")
             webView.loadUrl(successfulTarget) // never reload the local nopage.html asset
@@ -1757,9 +2623,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // The checker runs whenever the app is on screen and only contacts the
+    // server while shouldPingNoPageTarget() is true; leaving the app stops it.
     private fun updateNoPagePinger() {
         if (!::noPagePinger.isInitialized) return
-        if (shouldPingNoPageTarget()) noPagePinger.start() else noPagePinger.stop()
+        if (activityResumed && !isFinishing && !isDestroyed) noPagePinger.start()
+        else noPagePinger.stop()
     }
 
     private fun bindSettingsCallbacks(fragment: SettingsFragment) {
@@ -1767,10 +2636,30 @@ class MainActivity : AppCompatActivity() {
         fragment.onReload = {
             if (::webView.isInitialized) {
                 // The user's Reload button is an explicit navigation request.
+                // Drop every saved copy of the site's files first, so updated
+                // extensions and scripts always come fresh from the server.
+                // Chats, settings and logins are stored separately (not touched).
+                webView.clearCache(true)
                 webView.loadUrl(KioskPrefs.getUrl(this))
             }
         }
         fragment.onSettingsChanged = { applyRuntimeSettings() }
+        fragment.onCloseApp = { closeApp() }
+    }
+
+    /**
+     * Close App (settings): closes the app completely, like a force stop.
+     * Keep Alive stops (its setting is unchanged, so it starts again on the
+     * next open), the app leaves the recent apps, and once the page is torn
+     * down in onDestroy the process ends, which also forgets server logins.
+     */
+    private fun closeApp() {
+        if (closingApp) return
+        closingApp = true
+        // Stopped first: once stopped, Android won't restart it when the
+        // process ends.
+        KeepAliveService.stop(this)
+        finishAndRemoveTask()
     }
 
     private fun showSettings() {
@@ -1808,24 +2697,6 @@ class MainActivity : AppCompatActivity() {
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         settingsFragment?.let { if (it.handleTouchEvent(event)) return true }
         return super.dispatchTouchEvent(event)
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == fileChooserResultCode) {
-            val results = if (data == null || resultCode != RESULT_OK) {
-                null
-            } else {
-                data.clipData?.let { clip ->
-                    (0 until clip.itemCount)
-                        .mapNotNull { clip.getItemAt(it).uri }
-                        .toTypedArray()
-                        .takeIf { it.isNotEmpty() }
-                } ?: WebChromeClient.FileChooserParams.parseResult(resultCode, data)
-            }
-            filePathCallback?.onReceiveValue(results)
-            filePathCallback = null
-        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -1886,19 +2757,6 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
     }
 
-    override fun onRetainCustomNonConfigurationInstance(): Any? {
-        if (!isFinishing && ::webView.isInitialized) {
-            // Keep the same WebView through rotations/recreation so the current DOM and
-            // JavaScript heap survive. The new Activity rebinds its clients to itself.
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            (webView.context as? MutableContextWrapper)?.baseContext = applicationContext
-            handingWebViewToRecreatedActivity = true
-            return RetainedBrowser(webView, blobDownloader,
-                requireNotNull(selectionAutoScroller))
-        }
-        return super.onRetainCustomNonConfigurationInstance()
-    }
-
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         // Diagnostic only: forcing a reload or clearing the cache here would
@@ -1909,6 +2767,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (isChangingConfigurations && !isFinishing && ::webView.isInitialized) {
+            // Keep the same WebView through rotations/recreation so the current DOM and
+            // JavaScript heap survive. The new Activity rebinds its clients to itself.
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            (webView.context as? MutableContextWrapper)?.baseContext = applicationContext
+            handingOffWebView = true
+            webViewHandoff.browser = RetainedBrowser(webView, blobDownloader,
+                requireNotNull(selectionAutoScroller))
+        } else if (isFinishing && !closingApp && ::webView.isInitialized && keepPageAllowed()) {
+            // Swiped away: park the live page for the next open instead of
+            // destroying it (Close App never parks).
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            (webView.context as? MutableContextWrapper)?.baseContext = applicationContext
+            handingOffWebView = true
+            parkedBrowser = RetainedBrowser(webView, blobDownloader,
+                requireNotNull(selectionAutoScroller))
+        }
+        httpLogin.dismissAll()
         findOnPageBar?.dismiss()
         findOnPageBar = null
         if (::webView.isInitialized) {
@@ -1928,7 +2804,7 @@ class MainActivity : AppCompatActivity() {
         pendingWebPermission?.deny()
         pendingWebPermission = null
 
-        if (::webView.isInitialized && !handingWebViewToRecreatedActivity) {
+        if (::webView.isInitialized && !handingOffWebView) {
             selectionAutoScroller?.close()
             try {
                 webView.stopLoading()
@@ -1945,6 +2821,46 @@ class MainActivity : AppCompatActivity() {
 
         // IMPORTANT: KeepAliveService is intentionally not stopped here.
         super.onDestroy()
+
+        if (closingApp) {
+            // A moment for the service and WebView to finish shutting down.
+            Handler(Looper.getMainLooper()).postDelayed({
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, 300L)
+        }
+    }
+
+    private fun keepPageAllowed(): Boolean =
+        KioskPrefs.getKeepAlive(this) && KioskPrefs.getKeepPageAfterSwipe(this)
+
+    // The parked page, if any. Thrown away if Keep Alive or the option has
+    // been turned off since.
+    private fun takeParkedBrowser(): RetainedBrowser? {
+        val parked = parkedBrowser ?: return null
+        parkedBrowser = null
+        if (keepPageAllowed()) return parked
+        try {
+            parked.selectionAutoScroller.close()
+            parked.view.destroy()
+            parked.downloads.cancelAllDownloads()
+        } catch (e: Exception) {
+            Log.w(TAG, "Parked WebView cleanup failed", e)
+        }
+        return null
+    }
+
+    // Web SQL is deprecated in WebView (no replacement); kept on for WebView
+    // versions that still have it.
+    @Suppress("DEPRECATION")
+    private fun WebSettings.enableWebSqlOnOlderWebViews() {
+        databaseEnabled = true
+    }
+
+    // Android 10+ always scans downloads into the media library (the call is
+    // deprecated there and does nothing); older Android needs asking.
+    @Suppress("DEPRECATION")
+    private fun DownloadManager.Request.scanWithMediaScannerOnOlderAndroid() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) allowScanningByMediaScanner()
     }
 
 }
