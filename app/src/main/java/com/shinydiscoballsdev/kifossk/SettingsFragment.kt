@@ -34,6 +34,7 @@ class SettingsFragment : Fragment() {
     private lateinit var spinnerTheme: Spinner
     private lateinit var btnSave: Button
     private lateinit var btnReload: Button
+    private lateinit var btnCloseApp: Button
     private lateinit var textExternalBrowserStatus: TextView
     private lateinit var btnChooseExternalBrowser: Button
     private lateinit var btnResetExternalBrowser: Button
@@ -60,6 +61,7 @@ class SettingsFragment : Fragment() {
 
     var onDismiss: (() -> Unit)? = null
     var onReload: (() -> Unit)? = null
+    var onCloseApp: (() -> Unit)? = null
     var onSettingsChanged: (() -> Unit)? = null
 
     override fun onCreateView(
@@ -118,6 +120,7 @@ class SettingsFragment : Fragment() {
         spinnerTheme = view.findViewById(R.id.spinnerTheme)
         btnSave = view.findViewById(R.id.buttonSave)
         btnReload = view.findViewById(R.id.buttonReload)
+        btnCloseApp = view.findViewById(R.id.buttonCloseApp)
         textExternalBrowserStatus = view.findViewById(R.id.textExternalBrowserStatus)
         btnChooseExternalBrowser = view.findViewById(R.id.buttonChooseExternalBrowser)
         btnResetExternalBrowser = view.findViewById(R.id.buttonResetExternalBrowser)
@@ -200,6 +203,11 @@ class SettingsFragment : Fragment() {
             saveSettings()
             onReload?.invoke()
             dismiss()
+        }
+
+        btnCloseApp.setOnClickListener {
+            saveSettings()
+            onCloseApp?.invoke()
         }
 
         fun updateExternalBrowserPreference() {
