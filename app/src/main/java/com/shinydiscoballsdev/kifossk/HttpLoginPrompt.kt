@@ -35,13 +35,13 @@ import androidx.appcompat.app.AppCompatActivity
  * the server dropping out don't ask again.
  *
  * isOwnAddress: whether an IP is (or was) this phone's. mainFrameUrl: the
- * page most recently requested, to learn the server's scheme and port
- * (Android only passes the host name).
+ * page most recently requested in the asking tab, to learn the server's
+ * scheme and port (Android only passes the host name).
  */
 class HttpLoginPrompt(
     private val activity: AppCompatActivity,
     private val isOwnAddress: (String) -> Boolean,
-    private val mainFrameUrl: () -> String?
+    private val mainFrameUrl: (WebView) -> String?
 ) {
     private class Site(val key: String, val url: String, val secure: Boolean)
 
@@ -285,7 +285,7 @@ class HttpLoginPrompt(
     // port from the page being loaded (or shown, or set in settings) on it.
     private fun siteFor(host: String, view: WebView): Site {
         val h = host.trim('[', ']').lowercase()
-        val candidates = listOfNotNull(mainFrameUrl(), view.url, KioskPrefs.getUrl(activity))
+        val candidates = listOfNotNull(mainFrameUrl(view), view.url, KioskPrefs.getUrl(activity))
         val url = candidates.firstOrNull { candidate ->
             try {
                 Uri.parse(candidate).host?.trim('[', ']')?.lowercase() == h

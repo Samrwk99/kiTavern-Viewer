@@ -1,20 +1,17 @@
-/* kiTavern: EXPERIMENTAL Chromium native selection-handle scroll bridge.
- * Wrapper-only runtime injection. SillyTavern assets are never modified.
- * Native Android selection handles remain owned by Chromium.
- * Native range updates are preserved; a guarded re-grab recovery repairs
- * the fixed DOM endpoint only if Chromium moves it incorrectly.
+/* kiTavern selection assist, injected into SillyTavern's page (its own files
+ * are never changed).
  *
- * One selection system: Chromium's. The native side assists a handle drag
- * only when begin() below confirms, at grab time, that the live selection is
- * page text inside one scroll region (#chat, or a settings/drawer panel) or
- * text selected inside a text field. It then keeps the handle inside that
- * region (above the keyboard) and scrolls it at the edges: fast in #chat,
- * gently everywhere else. Anything else stays fully native.
+ * Selection stays Chromium's own, markers and menu included. When a marker
+ * drag or hold-and-drag starts, the page confirms the selection is page text
+ * in one scroll region (#chat, a settings/drawer panel or a popup) or text
+ * inside a text field. The app then keeps the finger point inside that region
+ * (above the keyboard) and scrolls it at the edges: fast in #chat, gently
+ * elsewhere. Anything else stays fully native.
  */
 (function () {
     'use strict';
     var chat = document.getElementById('chat');
-    if (!chat || !window.STSelectionBridge) return 'not SillyTavern chat';
+    if (!chat || !window.KiTavernSelectionBridge) return 'not SillyTavern chat';
     if (window.__kiTavernHandleBridgeInstalled) {
         window.__kiTavernSelectionReport && window.__kiTavernSelectionReport();
         return 'already installed';
@@ -37,13 +34,13 @@
         '#chat .mesAvatarWrapper, #chat .mesAvatarWrapper *,',
         '#chat .mes_edit_buttons, #chat .mes_edit_buttons * {',
         ' -webkit-user-select:none!important; user-select:none!important; }',
-        // Temporary hit-test shielding only while dragging a *chat* handle.
-        'body.st-handle-dragging #form_sheld,',
-        'body.st-handle-dragging #top-bar,',
-        'body.st-handle-dragging #top-settings-holder,',
-        'body.st-handle-dragging #chat .mes_buttons,',
-        'body.st-handle-dragging #chat .mesAvatarWrapper,',
-        'body.st-handle-dragging #chat .ch_name {',
+        // During a chat drag these take no touches, so the end can't land on them.
+        'body.__kiTavernHandleDragging #form_sheld,',
+        'body.__kiTavernHandleDragging #top-bar,',
+        'body.__kiTavernHandleDragging #top-settings-holder,',
+        'body.__kiTavernHandleDragging #chat .mes_buttons,',
+        'body.__kiTavernHandleDragging #chat .mesAvatarWrapper,',
+        'body.__kiTavernHandleDragging #chat .ch_name {',
         ' pointer-events:none!important; }'
     ].join('\n');
 
@@ -97,8 +94,6 @@
         return el.scrollHeight > el.clientHeight + 1 &&
             /(auto|scroll|overlay)/.test(getComputedStyle(el).overflowY);
     }
-    // Page text selected inside one scroll region. Selections in text fields
-    // are reported collapsed by Chromium and are never assisted.
     // Nearest scroll box holding a node (never the chat shell or an editor).
     function scrollerOf(node) {
         var n = node && (node.nodeType === 1 ? node : node.parentElement);
@@ -107,7 +102,7 @@
             if (n.isContentEditable || n === shell) return null;
             // A text box's stand-in copy is never a region of its own here:
             // the panel around it stays the region.
-            if (n.classList && n.classList.contains('__ktFieldMirror')) continue;
+            if (n.classList && n.classList.contains('__kiTavernFieldMirror')) continue;
             if (scrollsY(n)) return n;
         }
         return null;
@@ -117,7 +112,7 @@
         if (!s || s.rangeCount !== 1 || s.isCollapsed) return null;
         var anchorInChat = inChat(s.anchorNode), focusInChat = inChat(s.focusNode);
         if (anchorInChat && focusInChat) return chat;
-        // Half in the chat: the chat backstop below handles it (unchanged).
+        // Half in the chat: confineChatSelection() handles it.
         if (anchorInChat || focusInChat) return null;
         var range = s.getRangeAt(0);
         var shared = scrollerOf(range.commonAncestorContainer);
@@ -197,9 +192,10 @@
             window.getSelection().setBaseAndExtent(parent, baseOffset, extent.node, extent.offset);
         } catch (_) { }
     }
-    // Called by the native side for every move of a page-driven drag (and
-    // after each scroll step), with the clamped finger point.
-    window.__stDropdownDragTo = function (x, y) {
+    // Called by the app for every move of a page-driven drag (a dropdown's, or
+    // a chat drag begun with the keyboard up) and after each scroll step, with
+    // the clamped finger point.
+    window.__kiTavernPageDragTo = function (x, y) {
         if (pageDrivenChat) { chatDriveTo(x, y); return; }
         var dropdown = pageDrivenDropdown;
         if (!dropdown || !Number.isFinite(x) || !Number.isFinite(y)) return;
@@ -261,7 +257,7 @@
         return box;
     }
     function chatDragging() {
-        return !!(document.body && document.body.classList.contains('st-handle-dragging'));
+        return !!(document.body && document.body.classList.contains('__kiTavernHandleDragging'));
     }
     function positionCmp(a, ao, b, bo) {
         try {
@@ -272,7 +268,7 @@
         } catch (_) { return null; }
     }
     function report(force) {
-        if (!document.getElementById('chat') || !window.STSelectionBridge) return;
+        if (!document.getElementById('chat') || !window.KiTavernSelectionBridge) return;
         var now = performance.now();
         if (!force && now - lastReportTime < 24) return;
         lastReportTime = now;
@@ -284,7 +280,7 @@
         var geometry = region || chat;
         var r = visibleRect(geometry);
         // A marker held in a box that's already at its end (top or bottom):
-        // let the native side take the marker a little past that edge, or a
+        // let the app take the marker a little past that edge, or a
         // push toward it could never be seen (the marker would stay pinned
         // inside the box) and the marker could never be let out.
         if (mirrorHold && mirrorHold.release && geometry === mirrorHold.mirror) {
@@ -293,9 +289,8 @@
             if (mirrorAtBottom(mirrorHold)) r.bottom = Math.max(r.bottom, Math.min(r.bottom + 48, outer.bottom));
             if (geometry.scrollTop <= 0.5) r.top = Math.min(r.top, Math.max(r.top - 48, outer.top));
         }
-        // Convert CSS viewport positions into Android WebView coordinates on
-        // the native side using innerWidth/innerHeight (not fixed dp scales).
-        window.STSelectionBridge.onSelectionStateChanged(
+        // CSS px; the app converts them using innerWidth/innerHeight.
+        window.KiTavernSelectionBridge.onSelectionStateChanged(
             !!region, anySelection,
             geometry === chat && !(activeRegion ? activeIsField : fieldOnly), r.left, r.top, r.right, r.bottom,
             Math.max(1, window.innerWidth), Math.max(1, window.innerHeight),
@@ -328,9 +323,8 @@
         var hit = document.elementFromPoint(x, y);
         // Let go over (or just beside) a text box's copy: the selection's end
         // is in its text, wherever Chromium put it. Never reach past the copy
-        // to another box nearby (an empty one, the one being typed in, ...),
-        // which used to happen when the finger was between two lines.
-        if (hit && hit.closest && hit.closest('.__ktFieldMirror')) return null;
+        // to another box nearby (an empty one, the one being typed in, ...).
+        if (hit && hit.closest && hit.closest('.__kiTavernFieldMirror')) return null;
         for (var mi = 0; mi < mirrors.length; mi++) {
             var mr = mirrors[mi].mirror.getBoundingClientRect();
             if (x >= mr.left - 16 && x <= mr.right + 16 &&
@@ -428,25 +422,24 @@
     function setHandleDragging(isDragging, endX, endY) {
         subpixelRemainder = 0;
         if (!isDragging) {
-            stopMirrorEdgeScroll();
             mirrorHold = null;
             // Both markers ended up in one box: hand the selection to the box.
             setTimeout(selectionIntoRealBox, 320);
         }
         var endedRegion = activeRegion;
         var ended = null;
-        if (!isDragging && window.__stSelectionAnchorLock) {
-            ended = window.__stSelectionAnchorLock.state();
+        if (!isDragging && window.__kiTavernSelectionAnchorLock) {
+            ended = window.__kiTavernSelectionAnchorLock.state();
             if (longPressActive) ended.word = longPressWord;
             if (Number.isFinite(endX) && Number.isFinite(endY)) {
                 ended.x = endX;
                 ended.y = endY;
             }
-            window.__stSelectionAnchorLock.end(); // clears activeRegion
+            window.__kiTavernSelectionAnchorLock.end(); // clears activeRegion
         }
         // Hit-test shielding is for chat drags only: in a settings panel it
         // would block the very text being selected.
-        document.body && document.body.classList.toggle('st-handle-dragging',
+        document.body && document.body.classList.toggle('__kiTavernHandleDragging',
             !!isDragging && activeRegion === chat && !activeIsField);
         report(true);
         if (!isDragging) {
@@ -464,11 +457,11 @@
             }
         }
     }
-    window.__stSetHandleDragging = setHandleDragging;
+    window.__kiTavernSetHandleDragging = setHandleDragging;
 
-    window.__stAutoScrollStep = function (deltaCssPixels, pointX, pointY) {
-        if (window.__stSelectionAnchorLock && Number.isFinite(pointX) && Number.isFinite(pointY)) {
-            window.__stSelectionAnchorLock.point(pointX, pointY);
+    window.__kiTavernAutoScrollStep = function (deltaCssPixels, pointX, pointY) {
+        if (window.__kiTavernSelectionAnchorLock && Number.isFinite(pointX) && Number.isFinite(pointY)) {
+            window.__kiTavernSelectionAnchorLock.point(pointX, pointY);
         }
         if (!activeRegion || !Number.isFinite(deltaCssPixels) ||
             Math.abs(deltaCssPixels) > 100) return;
@@ -500,17 +493,15 @@
                 mirrorPoint(pointX, pointY, true);
             }
             // New text has scrolled under the finger: extend to it.
-            if (pageDrivenDropdown || pageDrivenChat) window.__stDropdownDragTo(pointX, pointY);
+            if (pageDrivenDropdown || pageDrivenChat) window.__kiTavernPageDragTo(pointX, pointY);
         }
         report(true);
     };
 
     // ---- Keep a selection that starts in the chat inside the chat. ---------
-    // The native clamp keeps the dragged handle over #chat, but its exact
-    // hit-test point depends on the WebView version, and a long-press drag is
-    // not clamped at all. This is the backstop: if a selection anchored in
-    // #chat extends into the composer/top bar, pull its moving end back to
-    // the visible edge of the chat.
+    // The app keeps a dragged end over #chat, but Chromium's hit-test can
+    // still land outside it. Backstop: if a selection anchored in #chat
+    // extends outside it, pull its moving end back to the chat's visible edge.
     function edgeText(root, last) {
         var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
             acceptNode: function (n) {
@@ -583,14 +574,11 @@
         }
         var order = positionCmp(s.focusNode, s.focusOffset, chat, 0);
         if (order === null) return;
-        var lock = window.__stSelectionAnchorLock;
-        // Which edge to pull back to: where the finger is, when known. Page
-        // order can't tell: SillyTavern's background (#bg1) comes before the
-        // chat in the page but lies behind all of it, so an end that strayed
-        // onto it (e.g. into the space the keyboard just left) was pulled to
-        // the TOP edge, selecting everything up to the top of the chat.
-        // Best guide: where the moving end last was while still in the chat
-        // (it can only have strayed past the nearer edge). Else the finger.
+        var lock = window.__kiTavernSelectionAnchorLock;
+        // Which edge to pull back to. Page order can't tell: SillyTavern's
+        // background (#bg1) comes before the chat in the page but lies behind
+        // all of it. So use where the moving end last was in the chat (it can
+        // only have strayed past the nearer edge), else the finger.
         var below = order > 0;
         var cr = chat.getBoundingClientRect();
         var guideY = lastChatFocusY;
@@ -698,7 +686,7 @@
         if (!oldOrder || !newOrder || (oldOrder < 0) !== (newOrder < 0)) return;
         try { s.setBaseAndExtent(na.node, na.offset, nf.node, nf.offset); } catch (_) { }
     }
-    window.__stNativeHandleActive = function (active) {
+    window.__kiTavernNativeHandleActive = function (active) {
         nativeHandleActive = !!active;
         if (!nativeHandleActive) {
             setTimeout(fixFieldBoundaries, 90);
@@ -706,11 +694,11 @@
         }
     };
 
-    // The DOM endpoint stays valid even when its native handle is far outside
-    // the clipped #chat viewport. Chromium re-hit-tests both viewport handle
-    // coordinates on each new drag, which can dislodge this fixed endpoint.
-    // Capture before first MOVE; restore only if that endpoint changes.
-    window.__stSelectionAnchorLock = (function () {
+    // Marker drags. Chromium re-hit-tests both markers when a drag starts,
+    // which can move the end that should stay put (in #chat, its marker may be
+    // far off screen). That end is captured when the drag begins and restored
+    // only if it changes.
+    window.__kiTavernSelectionAnchorLock = (function () {
         var lockedNode = null, lockedOffset = 0, role = null;
         var lastPointX = NaN, lastPointY = NaN;
         var repairs = 0, lastRepair = -Infinity, repairing = false;
@@ -718,8 +706,8 @@
         function emptyRect(r) {
             return !r || (!r.top && !r.bottom && !r.left && !r.right);
         }
-        // #chat: the original measurement, unchanged (its repair depends on
-        // it). Settings panels: where the handle for this DOM end is drawn.
+        // #chat: the plain caret rect (the repair relies on it).
+        // Settings panels: where the handle for this DOM end is drawn.
         // Beside a field or block Chromium reports an empty rect for the
         // collapsed range, so use the neighbouring line (or field) instead.
         function endpointRect(node, offset, forChat) {
@@ -763,10 +751,9 @@
             lastPointX = NaN; lastPointY = NaN;
         }
         function repairIfNeeded() {
-            // #chat only. In settings panels the point under the handle is
-            // often a slider, input or unselectable label, and "repairing"
-            // from it threw the selection to the top of the panel, which
-            // Chromium then scrolled to at full speed.
+            // #chat only: in settings panels the point under the handle is often
+            // a slider, input or label, and repairing from it threw the
+            // selection to the top of the panel.
             if (activeRegion !== chat || activeIsField) return;
             if (!role || repairing || !lockedNode || !lockedNode.isConnected ||
                 !inRegion(lockedNode)) return;
@@ -816,10 +803,10 @@
             }
         }
         return {
-            // Called by the native side when a handle is grabbed. Returns
-            // 'upper'/'lower' for a selection in #chat, 'upper:panel'/
-            // 'lower:panel' for one in a settings panel; any other answer
-            // makes the native side leave the drag entirely to Chromium.
+            // Called by the app when a marker is grabbed. Returns 'upper' or
+            // 'lower' (the end being moved) for #chat, with ':panel', ':popup'
+            // or ':field' added elsewhere; any other answer leaves the drag
+            // entirely to Chromium.
             begin: function (x, y) {
                 stop();
                 var sel = window.getSelection();
@@ -851,7 +838,7 @@
                 var a = endpointRect(r.startContainer, r.startOffset, forChat);
                 var b = endpointRect(r.endContainer, r.endOffset, forChat);
                 if (!a || !b || !Number.isFinite(y)) return 'no-rect';
-                // Pick the DOM endpoint nearest the real popup handle tip; in a
+                // Pick the DOM end nearest the grabbed marker's tip; in a
                 // settings panel a single line is decided horizontally.
                 var upperDistance = Math.abs(a.bottom - y);
                 var lowerDistance = Math.abs(b.bottom - y);
@@ -925,18 +912,14 @@
         };
     })();
     // ---- Partial selection into text boxes -------------------------------
-    // Chromium never lets a selection that starts in page text end partway
-    // through a text box (textarea/input): it snaps that end to the box's edge.
-    // So when a selection starts in page text in a panel or popup, each text
-    // box there with text gets a read-only stand-in: a copy of its text in a
-    // div drawn exactly over it (same font, size, line breaks and scroll). The
-    // real box stays in place, invisible, keeping its space, so nothing moves
-    // and SillyTavern still has its box; the copy is never written back. A
-    // selection can then end anywhere in the copy, in either direction, and
-    // the markers, Copy and Share work as for any page text. The real boxes
-    // return as soon as the selection ends; tapping a copy puts the cursor
-    // there in the real box. Selections that start inside a box are untouched.
-    // Set to false to switch all of this off (whole-box behaviour as before).
+    // Chromium won't let a selection that starts in page text end partway into
+    // a text box (textarea/input): it snaps that end to the box's edge. So
+    // while a page selection is in a panel or popup, each text box there is
+    // covered by a read-only copy of its text (same font, line breaks and
+    // scroll) that the selection can end in. The real box stays in place,
+    // hidden, and is never written to. The boxes come back when the selection
+    // ends; tapping a copy puts the cursor there in the real box. Selections
+    // that start inside a box are untouched. false switches this off.
     var PARTIAL_FIELD_MIRRORS = true;
     var mirrors = [];          // {field, mirror, visibility, value}
     var mirrorRegion = null;
@@ -960,12 +943,12 @@
     // The grey hint text of an empty box, drawn in its copy without being
     // text: it can't be selected or copied.
     function ensureMirrorStyle() {
-        if (document.getElementById('__ktFieldMirrorStyle')) return;
+        if (document.getElementById('__kiTavernFieldMirrorStyle')) return;
         var style = document.createElement('style');
-        style.id = '__ktFieldMirrorStyle';
-        style.textContent = '.__ktFieldMirror[data-kt-hint]:empty::before{' +
-            'content:attr(data-kt-hint);color:var(--kt-hint-colour,rgba(128,128,128,.7));' +
-            '-webkit-text-fill-color:var(--kt-hint-colour,rgba(128,128,128,.7));' +
+        style.id = '__kiTavernFieldMirrorStyle';
+        style.textContent = '.__kiTavernFieldMirror[data-kitavern-hint]:empty::before{' +
+            'content:attr(data-kitavern-hint);color:var(--kiTavernHintColour,rgba(128,128,128,.7));' +
+            '-webkit-text-fill-color:var(--kiTavernHintColour,rgba(128,128,128,.7));' +
             'pointer-events:none;-webkit-user-select:none;user-select:none}';
         (document.head || document.documentElement).appendChild(style);
     }
@@ -992,7 +975,7 @@
     function makeMirror(field) {
         var cs = getComputedStyle(field);
         var div = document.createElement('div');
-        div.className = '__ktFieldMirror';
+        div.className = '__kiTavernFieldMirror';
         var st = div.style;
         for (var i = 0; i < MIRROR_STYLE_PROPS.length; i++) {
             var prop = MIRROR_STYLE_PROPS[i];
@@ -1028,13 +1011,13 @@
         div.textContent = field.value;
         if (!field.value) {
             ensureMirrorStyle();
-            div.setAttribute('data-kt-hint', field.placeholder || '');
+            div.setAttribute('data-kitavern-hint', field.placeholder || '');
             var hint = '';
             try { hint = getComputedStyle(field, '::placeholder').color; } catch (_) { }
             // Some WebViews report the box's own text colour for its hint:
             // then draw the hint as a faded version of that colour instead.
             if (!hint || hint === cs.color) hint = fadedColour(cs.color);
-            if (hint) st.setProperty('--kt-hint-colour', hint);
+            if (hint) st.setProperty('--kiTavernHintColour', hint);
         }
         field.parentNode.insertBefore(div, field.nextSibling);
         // Same text width as the box, whatever scroll bar either one has.
@@ -1091,7 +1074,6 @@
         mirrorRestoreTimer = 0;
         clearInterval(mirrorCheckTimer);
         mirrorCheckTimer = 0;
-        stopMirrorEdgeScroll();
         if (mirrorFrame) cancelAnimationFrame(mirrorFrame);
         mirrorFrame = 0;
         var list = mirrors;
@@ -1140,7 +1122,7 @@
         } catch (_) { }
     }
     // A marker picked up inside a copy is held there (begin() makes the copy
-    // the drag's region, so the native side clamps to it and scrolls it).
+    // the drag's region, so the app clamps to it and scrolls it).
     // With the other marker outside the box, it is let out once the box has
     // scrolled all the way in the direction it's being dragged: the drag's
     // region becomes the panel again and the marker carries on into the page.
@@ -1148,7 +1130,7 @@
     var MIRROR_RELEASE_ZONE = 24;
     function mirrorOfNode(node) {
         var el = node && (node.nodeType === 1 ? node : node.parentElement);
-        var m = el && el.closest ? el.closest('.__ktFieldMirror') : null;
+        var m = el && el.closest ? el.closest('.__kiTavernFieldMirror') : null;
         return m && mirrors.some(function (x) { return x.mirror === m; }) ? m : null;
     }
     // The copy a selection end is in: inside its text, or parked right
@@ -1159,7 +1141,7 @@
         if (m || !node || node.nodeType !== 1) return m;
         var before = offset > 0 ? node.childNodes[offset - 1] : null;
         if (before && before.nodeType === 1 && before.classList &&
-            before.classList.contains('__ktFieldMirror')) return mirrorOfNode(before);
+            before.classList.contains('__kiTavernFieldMirror')) return mirrorOfNode(before);
         return null;
     }
     // The copy under a grabbed marker. The marker hangs below the text line
@@ -1185,14 +1167,14 @@
         var hold = mirrorHold;
         if (!hold || !hold.release || activeRegion !== hold.mirror || !Number.isFinite(y)) return;
         var m = hold.mirror;
-        // The part of the box actually on screen: that's what the native side
+        // The part of the box actually on screen: that's what the app
         // keeps the marker inside. A box partly hidden below (or above) the
         // panel's visible area could otherwise never reach its edge zone.
         var r = visibleRect(m);
         // How far the drag has recently gone up or down: a turn the other way
         // (more than finger wobble) starts the count again.
         // The first point after grabbing only sets where it started: the
-        // native side may have pulled the marker's tip into the box.
+        // app may have pulled the marker's tip into the box.
         var dy = afterScroll || !Number.isFinite(hold.lastY) ? 0 : y - hold.lastY;
         if (!afterScroll) hold.lastY = y;
         if (dy > 0) {
@@ -1204,14 +1186,12 @@
         }
         var atTop = m.scrollTop <= 0.5;
         var atBottom = mirrorAtBottom(hold);
-        // Let it out only when the drag is heading toward that edge (not just
-        // because it began on the first or last visible line), the box has
-        // nothing left to scroll that way, and the point has reached the edge.
-        // Picked up right at the edge it only needs a few px toward it: the
-        // native side holds the point inside the box, so it can't go further.
-        // The point is the caret, reported 12px above the marker's tip, and
-        // the native side keeps the tip a few px inside the box: so at the
-        // bottom edge it can never get closer than about 16px. Allow for that.
+        // Let it out only when the drag heads toward that edge (not just
+        // because it began on the first or last line), the box has nothing
+        // left to scroll that way, and the point has reached the edge. The
+        // point is the caret (12px above the marker's tip) and the app keeps
+        // the tip a few px inside the box, so at the bottom it can't get
+        // closer than about 16px: the zone allows for that.
         var zone = Math.min(MIRROR_RELEASE_ZONE, (r.bottom - r.top) * 0.2);
         // Scrolled to the end by dragging that way: carry straight on out (the
         // finger is held at the edge, so further pushing can't be seen).
@@ -1223,9 +1203,6 @@
             report(true);
         }
     }
-    // Kept for the restore/stop paths; the copies no longer scroll by
-    // themselves while a marker passes through them.
-    function stopMirrorEdgeScroll() { }
     // Both ends of the selection in the same copy, after a drag: move the
     // selection into the real box at the same spot (Cut and Paste then work,
     // and both markers stay in the box like any selection made inside it).
@@ -1275,11 +1252,9 @@
         if (hasPageSelection(s)) {
             clearTimeout(mirrorRestoreTimer);
             mirrorRestoreTimer = 0;
-            // Still touching the panel that has the copies (an end left inside
-            // a copy and moved around there, both ends moved into it, ...):
-            // keep them. Rebuilding would delete the text the selection is in.
-            // A box nested in its own scroll area would otherwise look like a
-            // different region and do exactly that.
+            // Still in the panel that has the copies: keep them. Rebuilding
+            // would delete the text the selection is in (a box nested in its
+            // own scroll area would otherwise count as a different region).
             if (mirrors.length && mirrorRegion &&
                 (inNode(mirrorRegion, s.anchorNode) || inNode(mirrorRegion, s.focusNode))) return;
             var region = selectionRegion(s);
@@ -1295,14 +1270,13 @@
     }
 
     // ---- Long-press drag -------------------------------------------------
-    // Called by the native side once a finger that long-pressed a word starts
-    // dragging. Same regions and same scrolling as a handle drag; no DOM
-    // endpoint repair (Chromium decides which end moves with the finger).
-    // drive: true when the keyboard was up during this touch; a chat drag is
-    // then driven by the page (answer 'chat:drive', see __stChatDriveBegin).
-    window.__stLongPressDragBegin = function (drive) {
+    // Called by the app once a finger that long-pressed a word starts
+    // dragging. Same regions and scrolling as a marker drag, without the end
+    // repair. drive: the keyboard was up during this touch, so a chat drag is
+    // driven by the page (answer 'chat:drive', see __kiTavernChatDriveBegin).
+    window.__kiTavernLongPressDragBegin = function (drive) {
         var answer = longPressDragBegin();
-        if (answer === 'chat' && drive && window.__stChatDriveBegin()) answer = 'chat:drive';
+        if (answer === 'chat' && drive && window.__kiTavernChatDriveBegin()) answer = 'chat:drive';
         return answer;
     };
     function longPressDragBegin() {
@@ -1326,10 +1300,10 @@
             return 'stale';
         }
         if (!region) return 'outside';
-        window.__stSelectionAnchorLock.end();
+        window.__kiTavernSelectionAnchorLock.end();
         activeRegion = region;
         activeIsField = isField;
-        // Hold-and-drag: page-driven from the start (see __stDropdownDragTo).
+        // Hold-and-drag: page-driven from the start (see __kiTavernPageDragTo).
         pageDrivenDropdown = longPressDropdown;
         longPressActive = true;
         setHandleDragging(true);
@@ -1337,16 +1311,12 @@
         if (region === chat && !isField) return 'chat';
         return inPopup(region) ? 'popup' : 'panel';
     }
-    // A chat hold-and-drag begun while the keyboard was up. Chromium sets up
-    // its own hold-drag at the long press, while the chat is still its
-    // keyboard-up size; the keyboard then closes and the text moves under the
-    // finger, and Chromium's drag goes wrong: it jumps to the top or bottom of
-    // the chat, crawls, or stops. So for these the page moves the selection
-    // itself, as for dropdowns: the long-pressed word stays selected and the
-    // other end goes to the text under the (clamped) finger, on every move and
-    // every edge-scroll step. Chromium only gets the end of the touch, and
-    // then shows its markers on the selection as usual.
-    window.__stChatDriveBegin = function () {
+    // A chat hold-and-drag begun while the keyboard was up. Chromium's own drag
+    // goes wrong as the chat resizes under it (it jumps, crawls or stops), so
+    // the page moves the selection itself, as for dropdowns: the long-pressed
+    // word stays selected and the other end follows the clamped finger, on
+    // every move and scroll step. Chromium only gets the end of the touch.
+    window.__kiTavernChatDriveBegin = function () {
         if (!longPressActive || activeRegion !== chat || !longPressWord ||
             !longPressWord.start.node.isConnected || !longPressWord.end.node.isConnected) {
             return false;
@@ -1357,12 +1327,10 @@
     };
     // The text position under a point in the chat, or null. Only text counts:
     // over a gap, picture or button, caretRangeFromPoint can answer with the
-    // chat's start or end, which is the very jump this avoids. Between lines,
-    // paragraphs or messages the nearest text above or below is used, looked
-    // for in small steps either way (on a tie, the way the finger is going),
-    // so the end follows the finger line by line instead of stopping in a gap
-    // and then skipping ahead once the finger reaches text again. Left of the
-    // text (over an avatar, say) counts as the start of the line there.
+    // chat's start or end. In a gap the nearest text above or below is used
+    // (searched in small steps; on a tie, the way the finger is going), so the
+    // end moves line by line instead of skipping. Left of the text (over an
+    // avatar) counts as the start of that line.
     var DRIVE_REACH = 48, DRIVE_STEP = 3;
     function textCaret(x, y) {
         var caret = document.caretRangeFromPoint(x, y);
@@ -1403,15 +1371,10 @@
         }
         return null;
     }
-    // Moves arrive faster than the screen redraws (and each re-lays out the
-    // page), so they're applied at most once per frame, always with the latest
-    // point: the end moves every frame instead of catching up in jumps.
-    //
-    // At the start the finger has usually already moved on from the pressed
-    // word (it kept moving while the keyboard closed). Rather than jumping
-    // there in one go, the end sweeps from the word to the finger over a
-    // fraction of a second, fast at first and slowing as it arrives; from then
-    // on it follows the finger directly, with no lag.
+    // Applied at most once per frame, with the latest point (moves arrive
+    // faster than the screen redraws). At the start the finger has usually
+    // moved on from the pressed word while the keyboard closed: the end sweeps
+    // there quickly, easing in, then follows the finger directly.
     var DRIVE_EASE_MS = 9, DRIVE_CATCH_UP_MAX_MS = 75;
     var driveTarget = null, driveFrame = 0, driveLastY = NaN, driveDirection = 1;
     var driveShown = null, driveCatchUpStart = 0, driveLastTime = 0;
@@ -1435,7 +1398,7 @@
         if (!driveFrame) driveFrame = requestAnimationFrame(applyChatDrive);
     }
     // The finger lifted: the app calls this before ending Chromium's touch.
-    window.__stChatDriveFlush = function () { flushChatDrive(); };
+    window.__kiTavernChatDriveFlush = function () { flushChatDrive(); };
     // The drag is ending: go straight to the last point now, so it isn't lost.
     function flushChatDrive() {
         if (driveFrame) cancelAnimationFrame(driveFrame);
@@ -1488,16 +1451,15 @@
             s.focusNode === extent.node && s.focusOffset === extent.offset) return;
         try { s.setBaseAndExtent(base.node, base.offset, extent.node, extent.offset); } catch (_) { }
     }
-    // After a page-driven chat drag Chromium doesn't show its markers: its
-    // own drag never moved the selection, so as far as it knows there's
-    // nothing to show them for. A tap on selected text shows them (and the
-    // Copy menu) without changing the selection, so the app taps once. This
-    // picks the spot: on selected text, near the end that was dragged, on
-    // screen, and not on anything a tap would set off (link, button, image).
+    // After a page-driven chat drag Chromium doesn't show its markers (its own
+    // drag never moved the selection). Tapping selected text shows them and the
+    // menu without changing it, so the app taps once. This picks a spot on
+    // selected text near the dragged end, on screen, and not on anything a tap
+    // would set off (link, button, image).
     var TAP_AVOID = 'a, button, img, video, audio, iframe, input, textarea, select, summary, ' +
         'label, [onclick], [role="button"], .mes_button, .mes_buttons, .extraMesButtons, ' +
         '.mes_edit_buttons, .swipe_left, .swipe_right, .avatar, .code-copy, .fa-solid, .fa-regular';
-    window.__stChatTapPoint = function () {
+    window.__kiTavernChatTapPoint = function () {
         var s = window.getSelection();
         if (!hasPageSelection(s) || !inChat(s.anchorNode) || !inChat(s.focusNode) ||
             !document.caretRangeFromPoint) return '';
@@ -1531,13 +1493,9 @@
     };
     // Ends only a long-press drag, never a handle drag begun meanwhile.
     // x/y: where the finger was let go (CSS px), on a normal release.
-    window.__stLongPressDragEnd = function (x, y) {
+    window.__kiTavernLongPressDragEnd = function (x, y) {
         if (longPressActive) setHandleDragging(false, x, y);
     };
-    window.addEventListener('touchend', function () { stopMirrorEdgeScroll(); },
-        {capture:true, passive:true});
-    window.addEventListener('touchcancel', function () { stopMirrorEdgeScroll(); },
-        {capture:true, passive:true});
     window.addEventListener('touchstart', function (e) {
         lastTouchStart = performance.now();
         var t = e.touches && e.touches[0];
@@ -1555,23 +1513,21 @@
             Math.abs(t.clientY - touchStartY) > 12) touchMovedEarly = true;
     }, {capture:true, passive:true});
 
-    // Capture: text fields fire selectionchange/select at the field itself.
-    // A selection made in the page while a text box (e.g. the chat box) still
-    // has focus: take the focus off that box, as a browser does. Left
-    // focused, Chromium keeps treating the selection as belonging to a box
-    // being typed in, so its Copy/Paste menu keeps popping up and vanishing
-    // during the drag and the marker's position gets confused.
+    // A page selection made while a text box (e.g. the chat box) still has
+    // focus: take the focus off the box, as a browser does. Left focused,
+    // Chromium's menu flickers during the drag and the marker gets confused.
     function releaseFieldFocus(s) {
         var el = document.activeElement;
         if (!isTextField(el) || !hasPageSelection(s)) return;
         if (inNode(el, s.anchorNode) || inNode(el, s.focusNode)) return;
         try { el.blur(); } catch (_) { }
     }
+    // Capture: text fields fire selectionchange/select at the field itself.
     document.addEventListener('selectionchange', function () {
         if (hasPageSelection(window.getSelection())) lastSelectionChange = performance.now();
         releaseFieldFocus(window.getSelection());
         noteChatFocus(window.getSelection());
-        window.__stSelectionAnchorLock.check();
+        window.__kiTavernSelectionAnchorLock.check();
         scheduleConfine();
         updateMirrors();
         report(true);
@@ -1609,5 +1565,5 @@
         if (shellForResize) resizeWatcher.observe(shellForResize);
     }
     report(true);
-    return 'native-popup-handle-bridge-v29';
+    return 'installed';
 })();

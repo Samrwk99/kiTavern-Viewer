@@ -111,7 +111,7 @@ if (since) {
 // Called by the app with each change in the checker's result: an HTTP status
 // (or -1 when the server didn't answer at all), and whether the phone has a
 // network.
-window.__kiNoPageStatus = function (status, online) {
+window.__kiTavernNoPageStatus = function (status, online) {
     var proxy = isProxyCode(status) ? status : 0;
     var nowOffline = online === false;
     if (proxy === proxyStatus && nowOffline === offline &&

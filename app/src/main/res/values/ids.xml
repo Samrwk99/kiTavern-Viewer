@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <item name="selection_toolbar_bridge" type="id" />
+    <!-- The tab (MainActivity.PageTab) a WebView belongs to. -->
+    <item name="kitavern_page_tab" type="id" />
+    <!-- The page's side of the download bridge (BlobPageBridge). -->
+    <item name="kitavern_blob_bridge" type="id" />
 </resources>

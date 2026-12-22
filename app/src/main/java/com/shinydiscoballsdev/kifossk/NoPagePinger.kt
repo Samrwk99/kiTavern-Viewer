@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * While running (kt-viewer on screen), checks a few times a second whether
+ * While running (the app on screen), checks a few times a second whether
  * MainActivity says the "No Connection" page is showing; only then makes a
  * lightweight HTTP HEAD request to the target. It never stops itself, so it
  * cannot get stuck off. Network I/O never runs on the UI thread.
@@ -31,7 +31,7 @@ class NoPagePinger(
 
     companion object {
         private const val TAG = "NoPagePinger"
-        // Only runs while the user is looking at kt-viewer, and a down server
+        // Only runs while the app is on screen, and a down server
         // refuses instantly, so frequent attempts cost almost nothing.
         private const val INTERVAL_MS = 300L
         private const val CONNECT_TIMEOUT_MS = 700

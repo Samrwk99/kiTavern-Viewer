@@ -26,6 +26,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.WebResourceResponse
 import android.webkit.DownloadListener
@@ -73,8 +74,62 @@ import java.util.concurrent.atomic.AtomicBoolean
 @SuppressLint("SetJavaScriptEnabled")
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var webView: WebView
     private lateinit var container: FrameLayout
+
+    /**
+     * One open page (a tab): its WebView, its selection assist, and the page's
+     * own loading and "No Connection" state. Stored on its WebView (see tabOf),
+     * so it moves with it through theme changes and parking.
+     */
+    class PageTab(val view: WebView, val selectionAutoScroller: SillyTavernSelectionAutoScroller) {
+        val id = nextTabId++
+        // Shown in the tabs list: character and chat, read from the page.
+        var title = "SillyTavern"
+        var noPageAssetPageFinished = false
+        var mainFrameLoading = false
+        var recoveryNavigationPending = false
+        // A switch to the "No Connection" page has been queued (avoids double loads).
+        var noPageRedirectPending = false
+        // The last main-frame load error, so Android's own error page can be
+        // recognised without having to read its text (scripts may not run there).
+        var lastMainFrameErrorUrl: String? = null
+        var lastMainFrameErrorText: String? = null
+        var lastMainFrameErrorAt = 0L
+        // When the current page finished loading (see checkServerAfterResourceFailure).
+        var pageFinishedAt = 0L
+        // A page request answered with the blank stand-in because the server was
+        // down (see shouldInterceptRequest); its switch to nopage.html is running.
+        @Volatile var interceptedNoPageUrl: String? = null
+        // The page most recently requested (not its files), so a certificate
+        // error can be told apart from one on a single file of the page.
+        @Volatile var lastMainFrameRequestUrl: String? = null
+        // The page's last certificate error. Auto-reload pauses for a while if
+        // the same page fails its certificate again right after reloading.
+        var lastCertErrorUrl: String? = null
+        var lastCertErrorAt = 0L
+        var certRecoveryPausedUntil = 0L
+        // A real, working SillyTavern page is showing (checked after it loads).
+        var workingPageShown = false
+        // The checker's last result sent to the "No Connection" page (avoids repeats).
+        var lastPingStatusShown = Int.MIN_VALUE
+        // Hidden behind the "No Connection" colour while a failed load switches
+        // to nopage.html, so Android's error page is never seen.
+        var errorCoverActive = false
+        // A "is the server down?" check is already running.
+        val serverCheckInFlight = AtomicBoolean(false)
+    }
+
+    // The open tabs, in the order shown; one unless "Enable multiple tabs" is on.
+    private val tabs = mutableListOf<PageTab>()
+    // The tab on screen. All tabs keep running; only this one is visible and
+    // gets the keyboard, selection assist and the No Connection checker.
+    private lateinit var activeTab: PageTab
+    private val hasWebView: Boolean get() = ::activeTab.isInitialized
+    private val webView: WebView get() = activeTab.view
+    private val selectionAutoScroller: SillyTavernSelectionAutoScroller?
+        get() = if (hasWebView) activeTab.selectionAutoScroller else null
+
+    private fun tabOf(view: WebView?): PageTab? = view?.getTag(R.id.kitavern_page_tab) as? PageTab
     // A native ACTION_DOWN can reach us before Chromium's compositor takes the
     // scrollbar gesture. Keep a passive snapshot of the *actual thumb bounds*
     // so we only intercept a new press on/near that thumb, never its whole track.
@@ -108,56 +163,27 @@ class MainActivity : AppCompatActivity() {
     private var settingsFragment: SettingsFragment? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
+    // The page that asked for it.
+    private var pendingWebPermissionView: WebView? = null
 
     private lateinit var noPagePinger: NoPagePinger
     private var activityResumed = false
     private var activityHasWindowFocus = false
-    private var noPageAssetPageFinished = false
-    private var mainFrameLoading = false
-    private var recoveryNavigationPending = false
-    // A switch to the "No Connection" page has been queued (avoids double loads).
-    private var noPageRedirectPending = false
-    // The last main-frame load error, so Android's own error page can be
-    // recognised without having to read its text (scripts may not run there).
-    private var lastMainFrameErrorUrl: String? = null
-    private var lastMainFrameErrorText: String? = null
-    private var lastMainFrameErrorAt = 0L
-    // When the current page finished loading, and whether a "is the server
-    // down?" check is already running (see checkServerAfterResourceFailure).
-    private var pageFinishedAt = 0L
-    // A page request answered with the blank stand-in because the server was
-    // down (see shouldInterceptRequest); its switch to nopage.html is running.
-    @Volatile private var interceptedNoPageUrl: String? = null
-    // The page most recently requested (not its files), so a certificate
-    // error can be told apart from one on a single file of the page.
-    @Volatile private var lastMainFrameRequestUrl: String? = null
-    // The page's last certificate error. Auto-reload pauses for a while if
-    // the same page fails its certificate again right after reloading.
-    private var lastCertErrorUrl: String? = null
-    private var lastCertErrorAt = 0L
-    private var certRecoveryPausedUntil = 0L
     // Servers that ask for a username and password (see HttpLoginPrompt).
     private val httpLogin by lazy {
         HttpLoginPrompt(this, { ip -> isOnThisPhone(ip) || wasOwnAddress(ip) },
-            { lastMainFrameRequestUrl })
+            { view -> tabOf(view)?.lastMainFrameRequestUrl })
     }
-    // A real, working SillyTavern page is on screen (checked after it loads),
-    // and when the app last left one because the server stopped answering.
-    // Lets the "No Connection" page say SillyTavern may be restarting.
-    private var workingPageShown = false
+    // When the app last left a working SillyTavern page because the server
+    // stopped answering. Lets the "No Connection" page say SillyTavern may be
+    // restarting.
     private var lastWorkingAt = 0L
-    // The checker's last result sent to the "No Connection" page (avoids repeats).
-    private var lastPingStatusShown = Int.MIN_VALUE
     // Every address this phone has had (e.g. its own Wi-Fi IP), so a URL using
     // one is known to be this phone even after Wi-Fi is turned off.
     private val ownAddressesSeen: MutableSet<String> =
         java.util.Collections.synchronizedSet(mutableSetOf())
-    // The page is hidden behind the "No Connection" colour while a failed load
-    // switches to nopage.html, so Android's error page is never seen.
-    private var errorCoverActive = false
-    private val serverCheckInFlight = AtomicBoolean(false)
-    // The WebView outlives this Activity (handed to a recreated one, or
-    // parked after a swipe-away), so onDestroy must not destroy it.
+    // The tabs outlive this Activity (handed to a recreated one, or parked
+    // after a swipe-away), so onDestroy must not destroy them.
     private var handingOffWebView = false
     // Close App was pressed: the process ends once this Activity is gone.
     private var closingApp = false
@@ -181,25 +207,24 @@ class MainActivity : AppCompatActivity() {
         get() = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
 
 
-    // Retain the download bridge with the live WebView so in-flight downloads
-    // continue using the same output stream across Activity recreation.
-    private data class RetainedBrowser(
-        val view: WebView,
-        val downloads: BlobDownloaderInterface,
-        val selectionAutoScroller: SillyTavernSelectionAutoScroller
+    // The live tabs, with the download bridge so in-flight downloads continue
+    // using the same output stream across Activity recreation.
+    private class RetainedTabs(
+        val tabs: MutableList<PageTab>,
+        var active: PageTab,
+        val downloads: BlobDownloaderInterface
     )
 
     /**
-     * Carries the live WebView (a RetainedBrowser) from an Activity being
-     * recreated (theme change, rotation...) to the new one: ViewModels survive
-     * recreation, so the page's DOM and JavaScript state survive with it.
+     * Carries the live tabs (a RetainedTabs) from an Activity being recreated
+     * (theme change, rotation...) to the new one: ViewModels survive
+     * recreation, so the pages' DOM and JavaScript state survive with them.
      */
     class WebViewHandoff : ViewModel() {
         var browser: Any? = null
     }
     private val webViewHandoff by lazy { ViewModelProvider(this)[WebViewHandoff::class.java] }
     private var retainedDownloadBridge: BlobDownloaderInterface? = null
-    private var selectionAutoScroller: SillyTavernSelectionAutoScroller? = null
     private var findOnPageBar: FindOnPageBar? = null
     private val blobDownloader: BlobDownloaderInterface
         get() = retainedDownloadBridge ?: BlobDownloaderInterface(applicationContext).also {
@@ -207,10 +232,35 @@ class MainActivity : AppCompatActivity() {
         }
 
     companion object {
-        // The live page, parked when the app was swiped away with "Keep page
+        // The live tabs, parked when the app was swiped away with "Keep page
         // after swiping away" on. Lives as long as the process (kept running
-        // by Keep Alive); the next MainActivity takes it back.
-        private var parkedBrowser: RetainedBrowser? = null
+        // by Keep Alive); the next MainActivity takes them back.
+        private var parkedTabs: RetainedTabs? = null
+        private var nextTabId = 1
+        // "Enable multiple tabs": at most this many.
+        const val MAX_TABS = 9
+        // The character (or group) and chat open in a SillyTavern page.
+        private const val TAB_TITLE_SCRIPT = """
+            (function () {
+                try {
+                    var st = window.SillyTavern;
+                    var c = st && st.getContext ? st.getContext() : null;
+                    if (!c) return null;
+                    var name = '';
+                    if (c.groupId) {
+                        var groups = c.groups || [];
+                        for (var i = 0; i < groups.length; i++) {
+                            if (String(groups[i].id) === String(c.groupId)) name = groups[i].name || '';
+                        }
+                    } else if (c.characterId !== undefined && c.characterId !== null &&
+                            c.characters && c.characters[c.characterId]) {
+                        name = c.characters[c.characterId].name || c.name2 || '';
+                    }
+                    var chat = c.chatId || (c.getCurrentChatId ? c.getCurrentChatId() : '') || '';
+                    return {name: String(name), chat: String(chat)};
+                } catch (e) { return null; }
+            })();
+        """
 
         // Scroll bar grab zone width (CSS px), measured in from the right edge
         // of the scroll bar. Used by both the app and the page, so this is the
@@ -441,7 +491,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pushKeyboardLiftToWebView() {
-        if (!::webView.isInitialized || !webView.isAttachedToWindow ||
+        if (!hasWebView || !webView.isAttachedToWindow ||
             !UrlValidator.isValid(webView.url) || webView.height <= 0
         ) return
 
@@ -860,7 +910,7 @@ class MainActivity : AppCompatActivity() {
             })();
         """.trimIndent()
         target.evaluateJavascript(script) { _ ->
-            if (::webView.isInitialized && webView === target) scheduleKeyboardLiftUpdate()
+            if (hasWebView && webView === target) scheduleKeyboardLiftUpdate()
         }
     }
 
@@ -874,7 +924,7 @@ class MainActivity : AppCompatActivity() {
         if (requestedOrientation != wantedOrientation) requestedOrientation = wantedOrientation
 
         updateKeyboardStartupMode()
-        if (::webView.isInitialized) updateChatFocusPolicy(webView)
+        for (tab in tabs) updateChatFocusPolicy(tab.view)
 
         if (KioskPrefs.getScreenOn(this)) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -883,9 +933,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun isCurrentPageOrigin(origin: Uri): Boolean {
-        if (!::webView.isInitialized) return false
-        val page = Uri.parse(webView.url ?: return false)
+    // Whether origin is the top-level page shown in this tab (not an embedded frame).
+    private fun isPageOrigin(view: WebView?, origin: Uri): Boolean {
+        if (view == null || tabOf(view) !in tabs) return false
+        val page = Uri.parse(view.url ?: return false)
         val firstScheme = page.scheme?.lowercase() ?: return false
         if (firstScheme != "http" && firstScheme != "https") return false
         if (!firstScheme.equals(origin.scheme, ignoreCase = true) ||
@@ -910,8 +961,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun completePendingWebPermission() {
         val request = pendingWebPermission ?: return
+        val view = pendingWebPermissionView
         pendingWebPermission = null
-        if (!isCurrentPageOrigin(request.origin)) {
+        pendingWebPermissionView = null
+        if (!isPageOrigin(view, request.origin)) {
             request.deny()
             return
         }
@@ -949,45 +1002,52 @@ class MainActivity : AppCompatActivity() {
     private fun setupWebView(savedInstanceState: Bundle?) {
         applyRuntimeSettings()
         val forceReload = intent?.getBooleanExtra(EXTRA_RELOAD, false) == true
-        val retained = webViewHandoff.browser as? RetainedBrowser ?: takeParkedBrowser()
+        val retained = webViewHandoff.browser as? RetainedTabs ?: takeParkedTabs()
         webViewHandoff.browser = null
-        retainedDownloadBridge = retained?.downloads
-        val retainedWebView = retained?.view
-        webView = createConfiguredWebView(retainedWebView)
-        // Use the same JS bridge and touch-handle listeners after a retained WebView
-        // moves to a recreated Activity. Do not install duplicate listeners.
-        selectionAutoScroller = retained?.selectionAutoScroller
-            ?: SillyTavernSelectionAutoScroller(webView)
-        container.addView(
-            webView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-        // A retained/restored WebView may never fire onPageFinished again.
-        webView.post {
-            installKeyboardLift(webView)
-            updateChatFocusPolicy(webView)
-            installScrollbarDrag(webView)
-            installSelectionScript(webView)
-        }
 
-        // If this is a configuration/recreation hand-off, keep the same WebView object
-        // and its live DOM/JS heap. An explicit EXTRA_RELOAD still overrides retention.
-        if (retainedWebView != null) {
-            mainFrameLoading = retainedWebView.progress < 100
-            noPageAssetPageFinished = !forceReload && !mainFrameLoading &&
-                isNoPageAssetUrl(retainedWebView.url)
-            if (forceReload) webView.loadUrl(KioskPrefs.getUrl(this))
-            else {
-                val retained = webView
-                retained.postDelayed({ replaceAndroidErrorPage(retained) }, 500L)
+        // A configuration/recreation hand-off, or tabs parked after a swipe-away:
+        // keep the same WebViews and their live DOM/JS heaps. An explicit
+        // EXTRA_RELOAD still reloads the tab on screen.
+        if (retained != null) {
+            retainedDownloadBridge = retained.downloads
+            // Only the front tab is kept when multiple tabs are off.
+            if (!KioskPrefs.getMultipleTabs(this)) {
+                for (tab in retained.tabs.toList()) {
+                    if (tab !== retained.active) {
+                        retained.tabs.remove(tab)
+                        destroyTab(tab)
+                    }
+                }
+            }
+            for (tab in retained.tabs) {
+                // Rebind its clients to this Activity (the old one is gone).
+                createConfiguredWebView(tab.view)
+                tab.mainFrameLoading = tab.view.progress < 100
+                tab.noPageAssetPageFinished = !tab.mainFrameLoading && isNoPageAssetUrl(tab.view.url)
+                tabs.add(tab)
+                addTabView(tab)
+            }
+            showTab(retained.active)
+            for (tab in tabs) {
+                val view = tab.view
+                // A retained WebView may never fire onPageFinished again.
+                view.post { installPageScripts(view) }
+                view.postDelayed({ replaceAndroidErrorPage(view) }, 500L)
+            }
+            if (forceReload) {
+                activeTab.noPageAssetPageFinished = false
+                webView.loadUrl(KioskPrefs.getUrl(this))
             }
             intent?.removeExtra(EXTRA_RELOAD)
             updateNoPagePinger()
             return
         }
+
+        val first = newTab()
+        tabs.add(first)
+        addTabView(first)
+        showTab(first)
+        webView.post { installPageScripts(first.view) }
 
         val previousWebViewState = savedInstanceState?.getBundle(STATE_WEBVIEW)
         val restoredHistory = if (!forceReload && previousWebViewState != null) {
@@ -1023,13 +1083,176 @@ class MainActivity : AppCompatActivity() {
         if (!forceReload && restoredHistory != null &&
             isNoPageAssetUrl(webView.url) && webView.progress >= 100
         ) {
-            mainFrameLoading = false
-            noPageAssetPageFinished = true
+            activeTab.mainFrameLoading = false
+            activeTab.noPageAssetPageFinished = true
         }
 
         // Do not let a one-shot explicit reload extra cause another reload on recreation.
         intent?.removeExtra(EXTRA_RELOAD)
         updateNoPagePinger()
+    }
+
+    // The page scripts the app adds (keyboard lift, chat box focus, scroll bar
+    // drag, selection assist). Each skips pages that aren't SillyTavern.
+    private fun installPageScripts(view: WebView) {
+        installKeyboardLift(view)
+        updateChatFocusPolicy(view)
+        installScrollbarDrag(view)
+        installSelectionScript(view)
+    }
+
+    /** A new tab with a fresh WebView (nothing loaded yet). */
+    private fun newTab(): PageTab {
+        val view = createConfiguredWebView()
+        val tab = PageTab(view, SillyTavernSelectionAutoScroller(view))
+        view.setTag(R.id.kitavern_page_tab, tab)
+        return tab
+    }
+
+    // Adds a tab's WebView to the screen, hidden until showTab.
+    private fun addTabView(tab: PageTab) {
+        (tab.view.parent as? ViewGroup)?.removeView(tab.view)
+        tab.selectionAutoScroller.isActiveTab = false
+        tab.view.visibility = View.INVISIBLE
+        container.addView(
+            tab.view,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+    }
+
+    /**
+     * Puts this tab on screen. The other tabs stay attached and keep running,
+     * just hidden, as a page does while the app is in the background.
+     */
+    private fun showTab(tab: PageTab) {
+        val previous = if (hasWebView) activeTab else null
+        if (previous === tab && tab.view.visibility == View.VISIBLE) return
+        // (A tab whose renderer died is already out of the list.)
+        if (previous != null && previous !== tab && previous in tabs) {
+            findOnPageBar?.dismiss()
+            previous.selectionAutoScroller.isActiveTab = false
+            // The keyboard belonged to the page being hidden.
+            if (keyboardIsVisible) {
+                getSystemService(InputMethodManager::class.java)
+                    ?.hideSoftInputFromWindow(previous.view.windowToken, 0)
+            }
+            previous.view.clearFocus()
+            previous.view.evaluateJavascript(
+                "window.__kiTavernKeyboardLift && " +
+                    "window.__kiTavernKeyboardLift.setOcclusion(0, ${previous.view.height});", null
+            )
+            previous.view.visibility = View.INVISIBLE
+            // Only the tab on screen hears about keyboard changes, so the one
+            // being hidden would go on thinking the keyboard is up.
+            previous.selectionAutoScroller.onKeyboardChanged(false)
+        }
+        activeTab = tab
+        tab.selectionAutoScroller.onKeyboardChanged(keyboardIsVisible)
+        tab.selectionAutoScroller.isActiveTab = true
+        tab.view.visibility = View.VISIBLE
+        invalidateKeyboardLift()
+        scheduleKeyboardLiftUpdate()
+        updateNoPagePinger()
+    }
+
+    // Closes a tab for good (never the last one; see closeTab).
+    private fun destroyTab(tab: PageTab) {
+        tab.selectionAutoScroller.close()
+        blobBridgeOf(tab.view)?.close()
+        try {
+            tab.view.stopLoading()
+            (tab.view.parent as? ViewGroup)?.removeView(tab.view)
+            // Break native callback references before releasing the renderer.
+            tab.view.webChromeClient = null
+            tab.view.webViewClient = WebViewClient()
+            tab.view.destroy()
+        } catch (e: Exception) {
+            Log.w(TAG, "Tab cleanup failed", e)
+        }
+    }
+
+    // ---- Tabs (settings: "Enable multiple tabs") ---------------------------
+
+    private fun tabInfos(): List<SettingsFragment.TabInfo> =
+        tabs.map { SettingsFragment.TabInfo(it.id, it.title, hasWebView && it === activeTab) }
+
+    /** A new tab with the SillyTavern URL, switched to straight away. */
+    private fun openNewTab() {
+        if (!KioskPrefs.getMultipleTabs(this) || tabs.size >= MAX_TABS || !hasWebView) return
+        val tab = newTab()
+        tabs.add(tab)
+        addTabView(tab)
+        tab.view.loadUrl(KioskPrefs.getUrl(this))
+        showTab(tab)
+        closeSettings()
+    }
+
+    private fun switchToTab(id: Int) {
+        val tab = tabs.firstOrNull { it.id == id } ?: return
+        showTab(tab)
+        closeSettings()
+    }
+
+    // There is always at least one tab: the last one can't be closed.
+    private fun closeTab(id: Int) {
+        val tab = tabs.firstOrNull { it.id == id } ?: return
+        if (tabs.size <= 1) return
+        if (tab === activeTab) {
+            val index = tabs.indexOf(tab)
+            showTab(tabs.getOrNull(index + 1) ?: tabs[index - 1])
+        }
+        tabs.remove(tab)
+        destroyTab(tab)
+        settingsFragment?.refreshTabs()
+    }
+
+    // "Enable multiple tabs" turned off: only the tab on screen stays.
+    private fun closeOtherTabs() {
+        if (!hasWebView) return
+        for (tab in tabs.toList()) {
+            if (tab !== activeTab) {
+                tabs.remove(tab)
+                destroyTab(tab)
+            }
+        }
+        settingsFragment?.refreshTabs()
+    }
+
+    /**
+     * Names each tab after its character (or group) and chat, read from
+     * SillyTavern, then updates the tabs list in settings.
+     */
+    private fun refreshTabTitles() {
+        for (tab in tabs) {
+            val url = tab.view.url
+            when {
+                isNoPageAssetUrl(url) -> tab.title = "No connection"
+                !UrlValidator.isValid(url) -> tab.title = "SillyTavern"
+                else -> tab.view.evaluateJavascript(TAB_TITLE_SCRIPT) { result ->
+                    tab.title = tabTitleFrom(result)
+                    settingsFragment?.refreshTabs()
+                }
+            }
+        }
+        settingsFragment?.refreshTabs()
+    }
+
+    private fun tabTitleFrom(result: String?): String {
+        val info = try { JSONObject(result ?: "") } catch (_: Exception) { null }
+            ?: return "SillyTavern"
+        val name = info.optString("name").trim()
+        var chat = info.optString("chat").trim()
+        // Chat files are usually named "<character> - <date>": skip the repeat.
+        if (name.isNotEmpty() && chat.startsWith("$name - ")) chat = chat.removePrefix("$name - ").trim()
+        return when {
+            name.isNotEmpty() && chat.isNotEmpty() -> "$name – $chat"
+            name.isNotEmpty() -> name
+            chat.isNotEmpty() -> chat
+            else -> "SillyTavern"
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -1076,7 +1299,13 @@ class MainActivity : AppCompatActivity() {
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
-        view.addJavascriptInterface(blobDownloader, "KiTavernBlobDownloader")
+        // Kept with the WebView, so its downloads stay its own after a theme
+        // change, rotation or swipe-away.
+        if (blobBridgeOf(view) == null) {
+            val bridge = BlobPageBridge(blobDownloader)
+            view.setTag(R.id.kitavern_blob_bridge, bridge)
+            view.addJavascriptInterface(bridge, "KiTavernBlobDownloader")
+        }
         // Reuse the bridge with retained WebViews (rotation does not re-inject
         // JavaScript interfaces into an already-loaded page).
         val scrollbarBridge = (view.tag as? ScrollbarTouchBridge)
@@ -1202,11 +1431,12 @@ class MainActivity : AppCompatActivity() {
             }
             // Hold-and-drag selection: true for events the selection assist
             // takes over (held back, or forwarded with a clamped position).
-            val forwarded = selectionAutoScroller?.onWebViewTouch(event) == true
+            val assist = tabOf(view)?.selectionAutoScroller
+            val forwarded = assist?.onWebViewTouch(event) == true
             if (event.actionMasked == MotionEvent.ACTION_UP ||
                 event.actionMasked == MotionEvent.ACTION_CANCEL) {
                 // Selection handles appear when a long press lifts.
-                selectionAutoScroller?.onWebViewTouchEnded()
+                assist?.onWebViewTouchEnded()
             }
             forwarded // Otherwise WebView/Chromium owns selection, editing and scrolling.
         }
@@ -1225,8 +1455,9 @@ class MainActivity : AppCompatActivity() {
             ): WebResourceResponse? {
                 if (view == null || request == null || !request.isForMainFrame ||
                     !request.method.equals("GET", ignoreCase = true)) return null
+                val tab = tabOf(view) ?: return null
                 val url = request.url
-                lastMainFrameRequestUrl = url.toString()
+                tab.lastMainFrameRequestUrl = url.toString()
                 val scheme = url.scheme?.lowercase()
                 if (scheme != "http" && scheme != "https") return null
                 val host = url.host ?: return null
@@ -1245,7 +1476,7 @@ class MainActivity : AppCompatActivity() {
                         timeoutMeansDown = !onPhone)
                 } ?: return null
                 val failedUrl = url.toString()
-                interceptedNoPageUrl = failedUrl
+                tab.interceptedNoPageUrl = failedUrl
                 Log.i(TAG, "Server unreachable ($error) for $failedUrl; showing No Connection page")
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) showNoPage(view, failedUrl, error, force = true)
@@ -1284,20 +1515,26 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                findOnPageBar?.dismiss()
-                selectionAutoScroller?.onNavigationStarted()
+                val tab = tabOf(view)
+                if (tab != null && hasWebView && tab === activeTab) {
+                    findOnPageBar?.dismiss()
+                    invalidateKeyboardLift()
+                }
+                tab?.selectionAutoScroller?.onNavigationStarted()
                 scrollbarBridge.bounds = null
                 super.onPageStarted(view, url, favicon)
-                invalidateKeyboardLift()
-                // Only ping when the local fallback has fully loaded and is idle.
-                mainFrameLoading = true
-                recoveryNavigationPending = false
-                noPageAssetPageFinished = false
-                if (isNoPageAssetUrl(url)) {
-                    noPageRedirectPending = false
-                    interceptedNoPageUrl = null
-                    workingPageShown = false
-                    lastPingStatusShown = Int.MIN_VALUE
+                if (view != null) cancelDownloadsOfLeftPage(view)
+                if (tab != null) {
+                    // Only ping when the local fallback has fully loaded and is idle.
+                    tab.mainFrameLoading = true
+                    tab.recoveryNavigationPending = false
+                    tab.noPageAssetPageFinished = false
+                    if (isNoPageAssetUrl(url)) {
+                        tab.noPageRedirectPending = false
+                        tab.interceptedNoPageUrl = null
+                        tab.workingPageShown = false
+                        tab.lastPingStatusShown = Int.MIN_VALUE
+                    }
                 }
                 updateNoPagePinger()
             }
@@ -1305,17 +1542,17 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (view != null) {
+                    cancelDownloadsOfLeftPage(view)
                     injectBlobInterceptor(view)
-                    installKeyboardLift(view)
-                    updateChatFocusPolicy(view)
-                    installScrollbarDrag(view)
-                    installSelectionScript(view)
+                    installPageScripts(view)
                     installDebugHeartbeat(view)
                 }
-                mainFrameLoading = false
-                recoveryNavigationPending = false
-                noPageAssetPageFinished = isNoPageAssetUrl(url ?: view?.url)
-                if (UrlValidator.isValid(view?.url)) pageFinishedAt = SystemClock.uptimeMillis()
+                tabOf(view)?.let { tab ->
+                    tab.mainFrameLoading = false
+                    tab.recoveryNavigationPending = false
+                    tab.noPageAssetPageFinished = isNoPageAssetUrl(url ?: view?.url)
+                    if (UrlValidator.isValid(view?.url)) tab.pageFinishedAt = SystemClock.uptimeMillis()
+                }
                 updateNoPagePinger()
                 if (view != null) {
                     // A page that just failed to load has finished as Android's
@@ -1357,16 +1594,17 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
 
+                val tab = tabOf(view) ?: return
                 val failedUrl = request.url.toString()
                 val errorText = error?.description?.toString()
                 // Already switching to the "No Connection" page for a certificate
                 // error on this page: keep that (more useful) message.
-                val certUrl = lastCertErrorUrl
+                val certUrl = tab.lastCertErrorUrl
                 if (certUrl != null && sameUrl(certUrl, failedUrl) &&
-                    SystemClock.uptimeMillis() - lastCertErrorAt < 3_000L) return
-                lastMainFrameErrorUrl = failedUrl
-                lastMainFrameErrorText = errorText
-                lastMainFrameErrorAt = SystemClock.uptimeMillis()
+                    SystemClock.uptimeMillis() - tab.lastCertErrorAt < 3_000L) return
+                tab.lastMainFrameErrorUrl = failedUrl
+                tab.lastMainFrameErrorText = errorText
+                tab.lastMainFrameErrorAt = SystemClock.uptimeMillis()
                 if (view != null) {
                     coverErrorPage(view)
                     showNoPage(view, failedUrl, errorText)
@@ -1408,8 +1646,9 @@ class MainActivity : AppCompatActivity() {
             ) {
                 handler?.cancel()
                 if (view == null || error == null) return
+                val tab = tabOf(view) ?: return
                 val failedUrl = error.url ?: return
-                val isPage = lastMainFrameRequestUrl?.let { sameUrl(it, failedUrl) } == true ||
+                val isPage = tab.lastMainFrameRequestUrl?.let { sameUrl(it, failedUrl) } == true ||
                     view.url?.let { sameUrl(it, failedUrl) } == true
                 if (!isPage) return // one file of the page: just blocked
                 val code = when (error.primaryError) {
@@ -1422,16 +1661,16 @@ class MainActivity : AppCompatActivity() {
                 val now = SystemClock.uptimeMillis()
                 // Failed again straight after reloading: the app's check and the
                 // page disagree about this certificate, so don't keep reloading.
-                val previous = lastCertErrorUrl
+                val previous = tab.lastCertErrorUrl
                 if (previous != null && sameUrl(previous, failedUrl) &&
-                    now - lastCertErrorAt < 10_000L) {
-                    certRecoveryPausedUntil = now + 30_000L
+                    now - tab.lastCertErrorAt < 10_000L) {
+                    tab.certRecoveryPausedUntil = now + 30_000L
                 }
-                lastCertErrorUrl = failedUrl
-                lastCertErrorAt = now
-                lastMainFrameErrorUrl = failedUrl
-                lastMainFrameErrorText = code
-                lastMainFrameErrorAt = now
+                tab.lastCertErrorUrl = failedUrl
+                tab.lastCertErrorAt = now
+                tab.lastMainFrameErrorUrl = failedUrl
+                tab.lastMainFrameErrorText = code
+                tab.lastMainFrameErrorAt = now
                 Log.i(TAG, "Certificate error ($code) for $failedUrl; showing No Connection page")
                 showNoPage(view, failedUrl, code, force = true)
             }
@@ -1512,7 +1751,9 @@ class MainActivity : AppCompatActivity() {
                 super.onProgressChanged(view, newProgress)
                 // onPageFinished can run before WebView reaches 100% progress.
                 // Start recovery probes once both signals say the page is idle.
-                if (newProgress == 100 && noPageAssetPageFinished && !mainFrameLoading) {
+                val tab = tabOf(view)
+                if (newProgress == 100 && tab != null && tab.noPageAssetPageFinished &&
+                    !tab.mainFrameLoading) {
                     updateNoPagePinger()
                 }
             }
@@ -1567,14 +1808,15 @@ class MainActivity : AppCompatActivity() {
             override fun onPermissionRequest(request: PermissionRequest?) {
                 if (request == null) return
                 runOnUiThread {
-                    // Grant media only to the currently displayed top-level origin,
-                    // not arbitrary embedded third-party frames.
-                    if (!isCurrentPageOrigin(request.origin)) {
+                    // Grant media only to this tab's top-level origin, not
+                    // arbitrary embedded third-party frames.
+                    if (!isPageOrigin(view, request.origin)) {
                         request.deny()
                         return@runOnUiThread
                     }
                     pendingWebPermission?.deny()
                     pendingWebPermission = request
+                    pendingWebPermissionView = view
                     val missing = requiredAndroidMediaPermissions(request).filter {
                         ContextCompat.checkSelfPermission(this@MainActivity, it) !=
                             PackageManager.PERMISSION_GRANTED
@@ -1587,6 +1829,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPermissionRequestCanceled(request: PermissionRequest?) {
                 if (request != null && pendingWebPermission === request) {
                     pendingWebPermission = null
+                    pendingWebPermissionView = null
                 }
             }
         }
@@ -1649,21 +1892,29 @@ class MainActivity : AppCompatActivity() {
         return view
     }
 
+    /**
+     * A page's renderer was killed (all tabs share one, so usually every tab
+     * at once). A tab that isn't on screen is closed rather than reloaded;
+     * the tab on screen (or the last one left) reloads in a new WebView.
+     */
     private fun recoverWebViewAfterRendererExit(deadWebView: WebView) {
-        findOnPageBar?.dismiss()
-        noPageAssetPageFinished = false
-        mainFrameLoading = false
-        recoveryNavigationPending = false
-        invalidateKeyboardLift()
+        val deadTab = tabOf(deadWebView)
         val urlToRestore = deadWebView.url
             ?.takeIf { UrlValidator.isValid(it) || isNoPageAssetUrl(it) }
             ?: KioskPrefs.getUrl(this)
 
-        (deadWebView.parent as? ViewGroup)?.removeView(deadWebView)
-        // Parked page lost: the next open starts a new one.
-        if (parkedBrowser?.view === deadWebView) parkedBrowser = null
+        // Parked tabs lost: the next open starts without them.
+        parkedTabs?.let { parked ->
+            if (deadTab != null && parked.tabs.remove(deadTab)) {
+                if (parked.tabs.isEmpty()) parkedTabs = null
+                else if (parked.active === deadTab) parked.active = parked.tabs[0]
+            }
+        }
         // A terminated renderer cannot finish its active Blob transfers.
         retainedDownloadBridge?.cancelAllDownloads()
+        val wasActive = deadTab != null && hasWebView && deadTab === activeTab
+        if (deadTab != null) deadTab.selectionAutoScroller.close()
+        (deadWebView.parent as? ViewGroup)?.removeView(deadWebView)
         try {
             deadWebView.destroy()
         } catch (e: Exception) {
@@ -1671,17 +1922,47 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!::container.isInitialized || isFinishing || isDestroyed) return
-        webView = createConfiguredWebView()
-        container.addView(
-            webView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
+        val index = tabs.indexOf(deadTab)
+        if (index < 0) return
+        if (!wasActive && tabs.size > 1) {
+            tabs.removeAt(index)
+            settingsFragment?.refreshTabs()
+            return
+        }
+        if (wasActive) {
+            findOnPageBar?.dismiss()
+            invalidateKeyboardLift()
+        }
         // This reload is intentional: the previous renderer is dead and cannot retain live JS state.
-        webView.loadUrl(urlToRestore)
-        updateNoPagePinger()
+        val replacement = newTab()
+        tabs[index] = replacement
+        addTabView(replacement)
+        replacement.view.loadUrl(urlToRestore)
+        showTab(replacement)
+        settingsFragment?.refreshTabs()
+    }
+
+    private fun blobBridgeOf(view: WebView): BlobPageBridge? =
+        view.getTag(R.id.kitavern_blob_bridge) as? BlobPageBridge
+
+    /**
+     * Cancels this tab's unfinished downloads whose page is gone (reloaded or
+     * navigated away). The page now showing is asked which ones it is still
+     * sending, because a page start alone isn't proof: a link that turns out
+     * to be a download can report one too, and the old page stays. Called at
+     * page start and again at page finish, by when any change has happened.
+     */
+    private fun cancelDownloadsOfLeftPage(view: WebView) {
+        val bridge = blobBridgeOf(view) ?: return
+        val open = bridge.unfinishedDownloads()
+        if (open.isEmpty()) return
+        view.evaluateJavascript(
+            "Object.keys(window.__kiTavernBlobTransfers || {}).join(',');"
+        ) { result ->
+            if (result == null || result == "null") return@evaluateJavascript
+            val stillSending = result.trim('"').split(',').toSet()
+            bridge.cancelDownloads(open - stillSending)
+        }
     }
 
     private fun handleBlobDownload(targetView: WebView?, blobUrl: String) {
@@ -1726,6 +2007,8 @@ class MainActivity : AppCompatActivity() {
                 if (window.__kiTavernBlobInterceptorInstalled) return;
                 window.__kiTavernBlobInterceptorInstalled = true;
                 window.__kiTavernBlobRegistry = window.__kiTavernBlobRegistry || {};
+                // Tokens of the downloads this page is still sending.
+                var transfers = window.__kiTavernBlobTransfers = {};
 
                 var create = URL.createObjectURL;
                 URL.createObjectURL = function(blob) {
@@ -1745,11 +2028,16 @@ class MainActivity : AppCompatActivity() {
                     var token = KiTavernBlobDownloader.beginDownload(blob.type || 'application/octet-stream',
                         filename || 'download');
                     if (!token) return;
+                    transfers[token] = true;
                     var offset = 0;
                     var chunkSize = 192 * 1024;
-                    function abort() { KiTavernBlobDownloader.cancelDownload(token); }
+                    function abort() {
+                        delete transfers[token];
+                        KiTavernBlobDownloader.cancelDownload(token);
+                    }
                     function next() {
                         if (offset >= blob.size) {
+                            delete transfers[token];
                             KiTavernBlobDownloader.finishDownload(token);
                             return;
                         }
@@ -2195,7 +2483,7 @@ class MainActivity : AppCompatActivity() {
     private fun installSelectionScript(target: WebView) {
         if (!UrlValidator.isValid(target.url)) return
         try {
-            selectionAutoScroller?.onPageReady()
+            tabOf(target)?.selectionAutoScroller?.onPageReady()
             val script = assets.open("native_selection_boundaries.js").bufferedReader().use { it.readText() }
             target.evaluateJavascript(script) { result ->
                 if (diagnosticsEnabled) Log.d(TAG, "Selection script: $result")
@@ -2248,12 +2536,13 @@ class MainActivity : AppCompatActivity() {
      */
     private fun showNoPage(view: WebView, failedUrl: String, error: String?,
                            force: Boolean = false) {
-        if ((noPageRedirectPending && !force) || isNoPageAssetUrl(failedUrl)) return
-        noPageRedirectPending = true
+        val tab = tabOf(view) ?: return
+        if ((tab.noPageRedirectPending && !force) || isNoPageAssetUrl(failedUrl)) return
+        tab.noPageRedirectPending = true
         if (force) coverErrorPage(view)
         // Leaving a working SillyTavern page: it was running until just now.
         val now = System.currentTimeMillis()
-        if (workingPageShown) lastWorkingAt = now
+        if (tab.workingPageShown) lastWorkingAt = now
         val recentlyRunning = lastWorkingAt > 0 && now - lastWorkingAt < RECENTLY_RUNNING_MS
         val target = buildString {
             append(NO_PAGE_ASSET_URL)
@@ -2268,7 +2557,7 @@ class MainActivity : AppCompatActivity() {
                 if (!isNoPageAssetUrl(view.url)) view.loadUrl(target)
             } finally {
                 // Cleared again by onPageStarted for the page; this is only a fallback.
-                view.postDelayed({ noPageRedirectPending = false }, 2_000L)
+                view.postDelayed({ tab.noPageRedirectPending = false }, 2_000L)
             }
         }
     }
@@ -2312,24 +2601,25 @@ class MainActivity : AppCompatActivity() {
      * So the same address loading successfully later is never replaced.
      */
     private fun replaceRecentErrorPage(view: WebView): Boolean {
-        val failedUrl = lastMainFrameErrorUrl ?: return false
+        val tab = tabOf(view) ?: return false
+        val failedUrl = tab.lastMainFrameErrorUrl ?: return false
         val shownUrl = view.url
         if (shownUrl.isNullOrBlank() || isNoPageAssetUrl(shownUrl)) return false
-        if (shownUrl == interceptedNoPageUrl) return true // blank stand-in: already switching
-        if (SystemClock.uptimeMillis() - lastMainFrameErrorAt > 15_000L) return false
+        if (shownUrl == tab.interceptedNoPageUrl) return true // blank stand-in: already switching
+        if (SystemClock.uptimeMillis() - tab.lastMainFrameErrorAt > 15_000L) return false
         if (!sameUrl(shownUrl, failedUrl)) return false
         // Only judge a page that has finished loading, never one mid-load
         // (e.g. SillyTavern coming back while it is still starting to appear).
-        if (mainFrameLoading || recoveryNavigationPending || view.progress < 100) return false
+        if (tab.mainFrameLoading || tab.recoveryNavigationPending || view.progress < 100) return false
         view.evaluateJavascript(
             "(function(){try{return document.getElementsByTagName('*').length;}" +
                 "catch(e){return 0;}})();"
         ) { result ->
             val elements = result?.trim()?.toIntOrNull() // null: scripts didn't run
             if ((elements == null || elements <= 40) && view.url == shownUrl &&
-                !isNoPageAssetUrl(view.url) && !mainFrameLoading && view.progress >= 100) {
+                !isNoPageAssetUrl(view.url) && !tab.mainFrameLoading && view.progress >= 100) {
                 Log.i(TAG, "Android error page still showing for $failedUrl; showing No Connection page")
-                showNoPage(view, failedUrl, lastMainFrameErrorText, force = true)
+                showNoPage(view, failedUrl, tab.lastMainFrameErrorText, force = true)
             }
         }
         return true
@@ -2344,16 +2634,17 @@ class MainActivity : AppCompatActivity() {
      * throws you off a working page. Pages that loaded long ago are left alone.
      */
     private fun checkServerAfterResourceFailure(view: WebView, resource: Uri, error: String?) {
+        val tab = tabOf(view) ?: return
         val pageUrl = view.url ?: return
         if (!UrlValidator.isValid(pageUrl) || isNoPageAssetUrl(pageUrl)) return
-        val loading = mainFrameLoading || view.progress < 100 ||
-            SystemClock.uptimeMillis() - pageFinishedAt < 15_000L
+        val loading = tab.mainFrameLoading || view.progress < 100 ||
+            SystemClock.uptimeMillis() - tab.pageFinishedAt < 15_000L
         if (!loading) return
         val page = try { Uri.parse(pageUrl) } catch (_: Exception) { return }
         if (!resource.scheme.equals(page.scheme, ignoreCase = true) ||
             !resource.host.equals(page.host, ignoreCase = true) ||
             effectivePort(resource) != effectivePort(page)) return
-        if (!serverCheckInFlight.compareAndSet(false, true)) return
+        if (!tab.serverCheckInFlight.compareAndSet(false, true)) return
         val probe = "${page.scheme}://${page.encodedAuthority}/"
         Thread({
             val serverDown = try {
@@ -2372,7 +2663,7 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             runOnUiThread {
-                serverCheckInFlight.set(false)
+                tab.serverCheckInFlight.set(false)
                 if (serverDown && !isFinishing && !isDestroyed &&
                     view.url == pageUrl && !isNoPageAssetUrl(view.url)) {
                     Log.i(TAG, "Server went down while $pageUrl was loading; showing No Connection page")
@@ -2417,14 +2708,15 @@ class MainActivity : AppCompatActivity() {
      * many elements) rather than an error page or the blank stand-in.
      */
     private fun noteWorkingPage(view: WebView) {
+        val tab = tabOf(view) ?: return
         val shownUrl = view.url
-        if (!UrlValidator.isValid(shownUrl) || shownUrl == interceptedNoPageUrl) return
+        if (!UrlValidator.isValid(shownUrl) || shownUrl == tab.interceptedNoPageUrl) return
         view.evaluateJavascript(
             "(function(){try{return document.getElementsByTagName('*').length;}" +
                 "catch(e){return 0;}})();"
         ) { result ->
             val elements = result?.trim()?.toIntOrNull() ?: 0
-            if (elements > 40 && view.url == shownUrl) workingPageShown = true
+            if (elements > 40 && view.url == shownUrl) tab.workingPageShown = true
         }
     }
 
@@ -2434,13 +2726,13 @@ class MainActivity : AppCompatActivity() {
      * "yes" for a server on the phone itself, which works offline).
      */
     private fun showPingStatusOnNoPage(status: Int) {
-        if (!::webView.isInitialized || !isNoPageAssetUrl(webView.url)) return
+        if (!hasWebView || !isNoPageAssetUrl(webView.url)) return
         val host = try { Uri.parse(currentNoPageRetryUrl()).host } catch (_: Exception) { null }
         val online = (host != null && (isOnThisPhone(host) || wasOwnAddress(host))) ||
             phoneHasNetwork()
         val key = if (online) status else -status - 1000 // one number per (status, online)
-        if (key == lastPingStatusShown) return
-        lastPingStatusShown = key
+        if (key == activeTab.lastPingStatusShown) return
+        activeTab.lastPingStatusShown = key
         webView.evaluateJavascript(
             "window.__kiTavernNoPageStatus && window.__kiTavernNoPageStatus($status,$online);", null
         )
@@ -2448,8 +2740,9 @@ class MainActivity : AppCompatActivity() {
 
     /** Hides the page area (in nopage.html's colour) until nopage.html is drawn. */
     private fun coverErrorPage(view: WebView) {
-        if (errorCoverActive || isNoPageAssetUrl(view.url)) return
-        errorCoverActive = true
+        val tab = tabOf(view) ?: return
+        if (tab.errorCoverActive || isNoPageAssetUrl(view.url)) return
+        tab.errorCoverActive = true
         (view.parent as? View)?.setBackgroundColor(NO_PAGE_COLOUR)
         view.alpha = 0f
         // Never leave the page hidden if the switch somehow doesn't happen.
@@ -2457,14 +2750,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun uncoverErrorPage(view: WebView) {
-        if (!errorCoverActive) return
-        errorCoverActive = false
+        val tab = tabOf(view) ?: return
+        if (!tab.errorCoverActive) return
+        tab.errorCoverActive = false
         view.alpha = 1f
     }
 
     // Reveal only once nopage.html's first frame is ready to be shown.
     private fun uncoverWhenDrawn(view: WebView) {
-        if (!errorCoverActive) return
+        if (tabOf(view)?.errorCoverActive != true) return
         try {
             view.postVisualStateCallback(SystemClock.uptimeMillis(),
                 object : WebView.VisualStateCallback() {
@@ -2566,7 +2860,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun currentNoPageRetryUrl(): String {
         val configuredUrl = KioskPrefs.getUrl(this)
-        if (!::webView.isInitialized || !isNoPageAssetUrl(webView.url)) return configuredUrl
+        if (!hasWebView || !isNoPageAssetUrl(webView.url)) return configuredUrl
         return try {
             Uri.parse(webView.url).getQueryParameter("url")
                 ?.takeIf { UrlValidator.isValid(it) }
@@ -2583,16 +2877,17 @@ class MainActivity : AppCompatActivity() {
      * order page-load events arrived in.
      */
     private fun shouldPingNoPageTarget(): Boolean {
+        // Only the tab on screen is checked (all tabs use the same server).
         return activityResumed &&
             settingsFragment == null &&
             !isFinishing &&
             !isDestroyed &&
-            !recoveryNavigationPending &&
-            ::webView.isInitialized &&
+            hasWebView &&
+            !activeTab.recoveryNavigationPending &&
             webView.isAttachedToWindow &&
             webView.progress >= 100 &&
             isNoPageAssetUrl(webView.url) &&
-            SystemClock.uptimeMillis() >= certRecoveryPausedUntil
+            SystemClock.uptimeMillis() >= activeTab.certRecoveryPausedUntil
     }
 
     // The checker's target is SillyTavern on this phone (fast checks), rather
@@ -2608,16 +2903,17 @@ class MainActivity : AppCompatActivity() {
         // Recheck state after the network callback to prevent stale navigation.
         if (!shouldPingNoPageTarget() || successfulTarget != currentNoPageRetryUrl()) return
 
-        recoveryNavigationPending = true // close the race before issuing loadUrl()
-        noPageAssetPageFinished = false
+        val tab = activeTab
+        tab.recoveryNavigationPending = true // close the race before issuing loadUrl()
+        tab.noPageAssetPageFinished = false
         updateNoPagePinger() // recoveryNavigationPending now blocks further pings
         try {
             Log.i(TAG, "Fallback page online again; retrying original website URL")
-            webView.loadUrl(successfulTarget) // never reload the local nopage.html asset
+            tab.view.loadUrl(successfulTarget) // never reload the local nopage.html asset
         } catch (e: Exception) {
-            recoveryNavigationPending = false
-            noPageAssetPageFinished = isNoPageAssetUrl(webView.url) &&
-                webView.progress >= 100 && !mainFrameLoading
+            tab.recoveryNavigationPending = false
+            tab.noPageAssetPageFinished = isNoPageAssetUrl(tab.view.url) &&
+                tab.view.progress >= 100 && !tab.mainFrameLoading
             updateNoPagePinger()
             Log.e(TAG, "Failed to start recovery navigation", e)
         }
@@ -2634,7 +2930,7 @@ class MainActivity : AppCompatActivity() {
     private fun bindSettingsCallbacks(fragment: SettingsFragment) {
         fragment.onDismiss = { closeSettings() }
         fragment.onReload = {
-            if (::webView.isInitialized) {
+            if (hasWebView) {
                 // The user's Reload button is an explicit navigation request.
                 // Drop every saved copy of the site's files first, so updated
                 // extensions and scripts always come fresh from the server.
@@ -2645,6 +2941,13 @@ class MainActivity : AppCompatActivity() {
         }
         fragment.onSettingsChanged = { applyRuntimeSettings() }
         fragment.onCloseApp = { closeApp() }
+        fragment.tabsProvider = { tabInfos() }
+        fragment.onSwitchTab = { id -> switchToTab(id) }
+        fragment.onNewTab = { openNewTab() }
+        fragment.onCloseTab = { id -> closeTab(id) }
+        fragment.onMultipleTabsChanged = { enabled ->
+            if (enabled) refreshTabTitles() else closeOtherTabs()
+        }
     }
 
     /**
@@ -2669,6 +2972,7 @@ class MainActivity : AppCompatActivity() {
             settingsFragment = existing
             bindSettingsCallbacks(existing)
             updateNoPagePinger()
+            if (KioskPrefs.getMultipleTabs(this)) refreshTabTitles()
             return
         }
 
@@ -2680,6 +2984,8 @@ class MainActivity : AppCompatActivity() {
             .add(android.R.id.content, fragment, SETTINGS_TAG)
             .commit()
         updateNoPagePinger()
+        // The tabs list shows each tab's current character and chat.
+        if (KioskPrefs.getMultipleTabs(this)) refreshTabTitles()
     }
 
     private fun closeSettings() {
@@ -2704,7 +3010,7 @@ class MainActivity : AppCompatActivity() {
         if (intent == null) return
         setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_RELOAD, false)) {
-            if (::webView.isInitialized) webView.loadUrl(KioskPrefs.getUrl(this))
+            if (hasWebView) webView.loadUrl(KioskPrefs.getUrl(this))
             intent.removeExtra(EXTRA_RELOAD)
         }
         updateNoPagePinger()
@@ -2712,7 +3018,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::webView.isInitialized) webView.onResume()
+        for (tab in tabs) tab.view.onResume()
         activityResumed = true
         updateNoPagePinger()
         // No loadUrl() here: returning from another app must not reload SillyTavern.
@@ -2743,7 +3049,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        if (::webView.isInitialized) {
+        if (hasWebView) {
             outState.putString(STATE_LAST_URL, webView.url)
             val webViewState = Bundle()
             try {
@@ -2767,29 +3073,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        if (isChangingConfigurations && !isFinishing && ::webView.isInitialized) {
-            // Keep the same WebView through rotations/recreation so the current DOM and
-            // JavaScript heap survive. The new Activity rebinds its clients to itself.
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            (webView.context as? MutableContextWrapper)?.baseContext = applicationContext
-            handingOffWebView = true
-            webViewHandoff.browser = RetainedBrowser(webView, blobDownloader,
-                requireNotNull(selectionAutoScroller))
-        } else if (isFinishing && !closingApp && ::webView.isInitialized && keepPageAllowed()) {
-            // Swiped away: park the live page for the next open instead of
-            // destroying it (Close App never parks).
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            (webView.context as? MutableContextWrapper)?.baseContext = applicationContext
-            handingOffWebView = true
-            parkedBrowser = RetainedBrowser(webView, blobDownloader,
-                requireNotNull(selectionAutoScroller))
+        if (isChangingConfigurations && !isFinishing && hasWebView) {
+            // Keep the same tabs through rotations/recreation so their DOM and
+            // JavaScript heaps survive. The new Activity rebinds their clients.
+            webViewHandoff.browser = detachTabs()
+        } else if (isFinishing && !closingApp && hasWebView && keepPageAllowed()) {
+            // Swiped away: park the live tabs for the next open instead of
+            // destroying them (Close App never parks).
+            parkedTabs = detachTabs()
         }
         httpLogin.dismissAll()
         findOnPageBar?.dismiss()
         findOnPageBar = null
-        if (::webView.isInitialized) {
-            (webView as? FindOnPageWebView)?.onFindOnPageRequested = null
-        }
+        for (tab in tabs) (tab.view as? FindOnPageWebView)?.onFindOnPageRequested = null
         activityResumed = false
         if (::container.isInitialized) {
             container.removeCallbacks(keyboardLiftUpdate)
@@ -2803,20 +3099,11 @@ class MainActivity : AppCompatActivity() {
         filePathCallback = null
         pendingWebPermission?.deny()
         pendingWebPermission = null
+        pendingWebPermissionView = null
 
-        if (::webView.isInitialized && !handingOffWebView) {
-            selectionAutoScroller?.close()
-            try {
-                webView.stopLoading()
-                (webView.parent as? ViewGroup)?.removeView(webView)
-                // Break native callback references before releasing the renderer.
-                webView.webChromeClient = null
-                webView.webViewClient = WebViewClient()
-                webView.destroy()
-                retainedDownloadBridge?.cancelAllDownloads()
-            } catch (e: Exception) {
-                Log.w(TAG, "WebView cleanup failed", e)
-            }
+        if (hasWebView && !handingOffWebView) {
+            for (tab in tabs) destroyTab(tab)
+            retainedDownloadBridge?.cancelAllDownloads()
         }
 
         // IMPORTANT: KeepAliveService is intentionally not stopped here.
@@ -2833,18 +3120,27 @@ class MainActivity : AppCompatActivity() {
     private fun keepPageAllowed(): Boolean =
         KioskPrefs.getKeepAlive(this) && KioskPrefs.getKeepPageAfterSwipe(this)
 
-    // The parked page, if any. Thrown away if Keep Alive or the option has
+    // Takes every tab off this Activity's screen, ready to be handed over.
+    private fun detachTabs(): RetainedTabs {
+        for (tab in tabs) {
+            (tab.view.parent as? ViewGroup)?.removeView(tab.view)
+            (tab.view.context as? MutableContextWrapper)?.baseContext = applicationContext
+        }
+        handingOffWebView = true
+        return RetainedTabs(tabs.toMutableList(), activeTab, blobDownloader)
+    }
+
+    // The parked tabs, if any. Thrown away if Keep Alive or the option has
     // been turned off since.
-    private fun takeParkedBrowser(): RetainedBrowser? {
-        val parked = parkedBrowser ?: return null
-        parkedBrowser = null
+    private fun takeParkedTabs(): RetainedTabs? {
+        val parked = parkedTabs ?: return null
+        parkedTabs = null
         if (keepPageAllowed()) return parked
+        for (tab in parked.tabs) destroyTab(tab)
         try {
-            parked.selectionAutoScroller.close()
-            parked.view.destroy()
             parked.downloads.cancelAllDownloads()
         } catch (e: Exception) {
-            Log.w(TAG, "Parked WebView cleanup failed", e)
+            Log.w(TAG, "Parked tabs cleanup failed", e)
         }
         return null
     }

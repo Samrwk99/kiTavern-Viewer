@@ -134,6 +134,25 @@ object KioskPrefs {
         getInstance(context).edit().putBoolean("keep_page_after_swipe", value).apply()
     }
 
+    /** Enable multiple tabs (default off: one page, no tabs list). */
+    fun getMultipleTabs(context: Context): Boolean =
+        getInstance(context).getBoolean("multiple_tabs", false)
+
+    fun setMultipleTabs(context: Context, value: Boolean) {
+        getInstance(context).edit().putBoolean("multiple_tabs", value).apply()
+    }
+
+    /**
+     * Compact tabs list: a "Tabs" row in settings opening a page with the list,
+     * instead of the list at the top of settings (default off).
+     */
+    fun getCompactTabsList(context: Context): Boolean =
+        getInstance(context).getBoolean("compact_tabs_list", false)
+
+    fun setCompactTabsList(context: Context, value: Boolean) {
+        getInstance(context).edit().putBoolean("compact_tabs_list", value).apply()
+    }
+
     /** Whether the ongoing notification has descriptive text; it can't remove the notification itself. */
     fun getShowNotification(context: Context): Boolean =
         getInstance(context).getBoolean("show_notification", true)
