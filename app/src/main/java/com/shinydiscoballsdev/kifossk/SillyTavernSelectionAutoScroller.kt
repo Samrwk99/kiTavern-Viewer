@@ -23,24 +23,21 @@ import kotlin.math.max
 import kotlin.math.sign
 
 /**
- * Experimental wrapper-side bridge for Chromium's native selection popups.
+ * Helps Chromium's text selection in SillyTavern: keeps a dragged marker (or a
+ * hold-and-drag finger) inside the scroll region the selection is in (#chat, a
+ * settings/drawer panel, a popup or a text field) and scrolls that region at
+ * its edges. The page script (native_selection_boundaries.js) confirms the
+ * region when each drag starts; anything else stays fully native.
  *
- * The touch handles are separate PopupWindow views; the ordinary WebView
- * OnTouchListener cannot see their drag stream. This class hooks *only* those
- * views, and only changes their coordinates for text selected inside one
- * scroll region (#chat, a settings/drawer panel, or a text field), confirmed
- * by the page at the moment the handle is grabbed. Anything else stays fully
- * native.
- * Incompatible WebView implementations automatically fall back to native input.
- *
- * SillyTavern files are unchanged. A guarded DOM-anchor recovery runs only
- * if Chromium corrupts the fixed endpoint when a handle is re-grabbed.
- * This depends on Chromium implementation details, not a supported WebView API.
+ * Chromium's markers are separate PopupWindow views that the WebView's own
+ * touch listener never sees, so this class hooks those views. It relies on
+ * Chromium implementation details, not a supported WebView API, and leaves
+ * input native where they don't match.
  */
 class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     companion object {
         private const val TAG = "KiTavernHandleBridge"
-        private const val BRIDGE = "STSelectionBridge"
+        private const val BRIDGE = "KiTavernSelectionBridge"
         // Hold-and-drag in the chat just after a long press that closed the
         // keyboard: wait this long after the keyboard last changed before
         // letting the drag start (the chat is still resizing until then),
@@ -55,8 +52,8 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         // constant speed range with no time-based acceleration.
         private const val PANEL_MIN_SPEED_DP_S = 30f
         private const val PANEL_MAX_SPEED_DP_S = 1_000f
-        // Only sustained native-handle edge auto-scrolling accelerates.
-        // Every 1.5 seconds in one direction adds 40%, up to 4x the usual speed.
+        // Only sustained edge scrolling in #chat accelerates: every 1.5 s in
+        // one direction adds 40%, up to 4x the usual speed.
         private const val ACCELERATION_INTERVAL_MS = 1_500L
         private const val ACCELERATION_STEP = 0.40f
         private const val MAX_ACCELERATION_FACTOR = 4.0f
@@ -127,10 +124,8 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     private var fedY = 0f
     private var running = false
     private var lastFrameNanos = 0L
-    // This clock runs only while the handle is actively edge-scrolling #chat
-    // (settings panels never accelerate).
-    // A change of direction, moving out of the edge zone, or lifting the
-    // finger resets it, so ordinary handle movement is never accelerated.
+    // Runs only while #chat is being edge-scrolled. A change of direction,
+    // leaving the edge zone or lifting the finger resets it.
     private var edgeScrollDirection = 0
     private var edgeScrollStartedMs = 0L
     private var jitter = false
@@ -165,6 +160,23 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         // geometry report and never loads arbitrary URLs or runs JS strings.
         webView.addJavascriptInterface(SelectionBridge(), BRIDGE)
     }
+
+    /**
+     * Whether this page's tab is the one on screen. Chromium's markers are found
+     * app-wide (see scanForHandles), so only that tab's assist may hook them.
+     */
+    var isActiveTab = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) {
+                cancelDrag()
+                for (view in hooked.toList()) {
+                    if (view.isAttachedToWindow) view.setOnTouchListener(null)
+                }
+                hooked.clear()
+            }
+        }
 
     fun onNavigationStarted() {
         pageReady = false
@@ -212,7 +224,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 }
             }
             webView.evaluateJavascript(
-                "window.__stSetHandleDragging && window.__stSetHandleDragging(false);", null
+                "window.__kiTavernSetHandleDragging && window.__kiTavernSetHandleDragging(false);", null
             )
         }
         dragging = false
@@ -235,7 +247,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         }
         forwardSynthetic(handle, release.action, fedX, fedY, release.eventTime)
         webView.evaluateJavascript(
-            "window.__stSetHandleDragging && window.__stSetHandleDragging(false);", null
+            "window.__kiTavernSetHandleDragging && window.__kiTavernSetHandleDragging(false);", null
         )
         dragging = false
         nativeDownDelivered = false
@@ -339,8 +351,8 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 val handleCssY = screenToCssY(originY)
                 try {
                     webView.evaluateJavascript(
-                        "window.__stSelectionAnchorLock && " +
-                        "window.__stSelectionAnchorLock.begin($handleCssX,$handleCssY);"
+                        "window.__kiTavernSelectionAnchorLock && " +
+                        "window.__kiTavernSelectionAnchorLock.begin($handleCssX,$handleCssY);"
                     ) { response ->
                         if (closed || generation != gestureGeneration ||
                             !dragging || handleRef?.get() !== handle) return@evaluateJavascript
@@ -417,8 +429,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 true
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // Multi-finger gestures are not supported by this experimental
-                // bridge. Cancel the intercepted handle sequence safely.
+                // A second finger: cancel the intercepted marker drag safely.
                 if (dragging && handleRef?.get() === handle) {
                     cancelDrag()
                     return@OnTouchListener true
@@ -432,8 +443,9 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     private class Role(val isChat: Boolean, val chromiumSpeed: Boolean = false)
 
     /**
-     * "upper"/"lower" = #chat; "upper:panel"/"lower:panel" = a settings panel;
-     * "lower:field" = a selection inside a text field.
+     * The page's answer from begin(): "upper" or "lower" (the end being moved)
+     * for #chat, with ":panel", ":popup" or ":field" added for a settings
+     * panel, a popup or a text field.
      */
     private fun parseRole(response: String?): Role? {
         val parts = (response?.trim()?.removeSurrounding("\"") ?: return null).split(':')
@@ -464,7 +476,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     private fun notifyNativeHandleActive(active: Boolean) {
         try {
             webView.evaluateJavascript(
-                "window.__stNativeHandleActive && window.__stNativeHandleActive($active);", null
+                "window.__kiTavernNativeHandleActive && window.__kiTavernNativeHandleActive($active);", null
             )
         } catch (_: RuntimeException) { }
     }
@@ -504,7 +516,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         scrolledDuringGesture = false
         gestureGeneration++
         webView.evaluateJavascript(
-            "window.__stSetHandleDragging && window.__stSetHandleDragging(false);", null
+            "window.__kiTavernSetHandleDragging && window.__kiTavernSetHandleDragging(false);", null
         )
         beginPassthrough(handle)
         var ended = false
@@ -556,15 +568,14 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
             webView.height.coerceAtLeast(1)
     }
 
-    // The clamped handle tip, not the physical finger, is where Chromium
-    // positions the caret. Supply a point slightly above that tip to the
-    // guarded DOM-anchor recovery helper.
+    // Chromium places the caret at the clamped marker tip, not the finger: give
+    // the page's end repair (the anchor lock) a point just above that tip.
     private fun reportMovingPoint(screenX: Float, screenY: Float) {
         val cssX = screenToCssX(screenX - fingerOffsetX)
         val cssY = screenToCssY(screenY - fingerOffsetY - dp(12f))
         webView.evaluateJavascript(
-            "window.__stSelectionAnchorLock && " +
-            "window.__stSelectionAnchorLock.point($cssX,$cssY);", null
+            "window.__kiTavernSelectionAnchorLock && " +
+            "window.__kiTavernSelectionAnchorLock.point($cssX,$cssY);", null
         )
     }
 
@@ -638,8 +649,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         val tipX = fingerX - fingerOffsetX
         val tipY = fingerY - fingerOffsetY
         // A text field can be short: scale the edge zone and insets to it so
-        // the middle of the field still selects without scrolling. #chat
-        // keeps its original, unscaled values.
+        // its middle still selects without scrolling. #chat isn't scaled.
         val scaleLimit = if (dragIsChat) Float.MAX_VALUE else bottom - top
         val zone = minOf(dp(EDGE_ZONE_DP), scaleLimit * 0.22f)
         val overshootMax = dp(MAX_OVERSHOOT_DP)
@@ -740,8 +750,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 stopFrames()
                 return
             }
-            // Increase speed only during uninterrupted edge auto-scrolling
-            // in the same direction; keep the existing native handle pump.
+            // Faster only during uninterrupted edge scrolling one way.
             val accelerated = acceleratedVelocity(
                 result.velocity, SystemClock.uptimeMillis()
             )
@@ -756,8 +765,8 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 scrolledDuringGesture = true
                 try {
                     webView.evaluateJavascript(
-                        "window.__stAutoScrollStep && " +
-                        "window.__stAutoScrollStep($delta,${screenToCssX(fedX - fingerOffsetX)}," +
+                        "window.__kiTavernAutoScrollStep && " +
+                        "window.__kiTavernAutoScrollStep($delta,${screenToCssX(fedX - fingerOffsetX)}," +
                         "${screenToCssY(fedY - fingerOffsetY - dp(12f))});"
                     ) { _ ->
                         if (generation == gestureGeneration) {
@@ -776,8 +785,8 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                     Log.w(TAG, "Unable to queue native-handle scroll", error)
                 }
             }
-            // The supplied diagnosis proposes a small alternating offset to
-            // make Chromium reconsider the native endpoint as chat moves.
+            // A tiny alternating nudge makes Chromium re-hit-test the moving
+            // end against the newly scrolled content.
             jitter = !jitter
             val deltaJitter = if (jitter) -sign(result.velocity) * dp(1.1f) else 0f
             forwardSynthetic(handle, MotionEvent.ACTION_MOVE,
@@ -822,7 +831,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     private fun scanForHandles() {
         // Not gated on the reported selection state: text-field selections
         // may not report on every WebView version, and scans are cheap.
-        if (closed || !pageReady || dragging) return
+        if (closed || !pageReady || dragging || !isActiveTab) return
         val now = SystemClock.uptimeMillis()
         if (now - lastScanMs < 100) return
         lastScanMs = now
@@ -861,7 +870,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     // so the handle assistance above never sees it. This path gives that
     // gesture the same clamp and edge auto-scroll. It runs only after the page
     // confirms the selection was made by THIS touch and sits in a scroll region
-    // (#chat or a settings panel); every other WebView touch passes untouched.
+    // (#chat, a panel or a popup); every other WebView touch passes untouched.
 
     private enum class LongPressState { IDLE, CHECKING, ASSIST, NATIVE }
 
@@ -870,9 +879,9 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     private var lpState = LongPressState.NATIVE
     private var lpDownTime = 0L
     private var lpNoReportChecked = false
-    // A hold-and-drag from a dropdown's text. Chromium would keep that
-    // selection trapped inside the dropdown, so its moves are not forwarded:
-    // the page sets the selection (dropdown -> finger) itself instead.
+    // Moves aren't forwarded to Chromium; the page sets the selection itself.
+    // For a hold-and-drag from a dropdown's text (Chromium would keep it
+    // trapped in the dropdown), or one in the chat begun with the keyboard up.
     private var lpPageDriven = false
     // The last position Chromium itself was given for this touch.
     private var lpChromiumX = 0f
@@ -893,16 +902,10 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     private var lpFedY = 0f
 
     /**
-     * Every WebView touch, called from MainActivity's WebView touch listener.
-     * Returns true only for events this class has itself forwarded (with a
-     * clamped position) to the WebView during an assisted long-press drag.
-     */
-    /**
      * Called by MainActivity whenever the keyboard shows or hides. A long
-     * press in the chat while typing closes the keyboard, and the chat then
-     * resizes and moves under the still finger for a moment. Dragging during
-     * that made the selection creep or jump and could stop the drag working,
-     * so the drag waits until the keyboard has finished closing.
+     * press in the chat while typing closes the keyboard, and the chat resizes
+     * under the still finger for a moment, so a hold-and-drag waits until the
+     * keyboard has finished closing.
      */
     fun onKeyboardChanged(visible: Boolean) {
         keyboardShown = visible
@@ -993,6 +996,11 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         (webView as? FindOnPageWebView)?.holdSelectionMenu(hold)
     }
 
+    /**
+     * Every WebView touch, from MainActivity's WebView touch listener. Returns
+     * true for events this class takes over (held back, or forwarded itself
+     * with a clamped position) during a hold-and-drag.
+     */
     fun onWebViewTouch(event: MotionEvent): Boolean {
         if (closed || !pageReady) return false
         when (event.actionMasked) {
@@ -1107,7 +1115,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         val drive = lpKeyboardAtDown || keyboardChangedAt > lpDownTime
         try {
             webView.evaluateJavascript(
-                "window.__stLongPressDragBegin ? window.__stLongPressDragBegin($drive) : 'none';"
+                "window.__kiTavernLongPressDragBegin ? window.__kiTavernLongPressDragBegin($drive) : 'none';"
             ) { response ->
                 val kind = response?.trim()?.removeSurrounding("\"")
                 val base = kind?.substringBefore(':')
@@ -1146,8 +1154,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 }
                 dragIsChat = base == "chat"
                 dragChromiumSpeed = base == "popup" || kind?.endsWith(":popup") == true
-                // A drag from a dropdown's text: the page drives it (see above).
-                // ...and a chat drag the page drives (the keyboard was up).
+                // Dropdown drags, and chat drags begun with the keyboard up.
                 lpPageDriven = base == "dropdown" || kind == "chat:drive"
                 // Chromium extends from (about) the finger itself.
                 fingerOffsetX = 0f
@@ -1185,7 +1192,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
             "${screenToCssX(releaseX)},${screenToCssY(releaseY)}" else ""
         try {
             webView.evaluateJavascript(
-                "window.__stLongPressDragEnd && window.__stLongPressDragEnd($point);", null
+                "window.__kiTavernLongPressDragEnd && window.__kiTavernLongPressDragEnd($point);", null
             )
         } catch (_: RuntimeException) { }
     }
@@ -1211,12 +1218,11 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
     }
 
     /**
-     * After a chat drag the page drove, Chromium doesn't show its markers (or
-     * the Copy menu): its own drag never moved the selection. A tap on the
-     * selected text makes it show both without changing the selection, which
-     * is what the user had to do by hand. So the app taps once, on a safe spot
+     * After a chat drag the page drove, Chromium doesn't show its markers or
+     * menu (its own drag never moved the selection). A tap on the selected
+     * text shows both without changing it, so the app taps once on a safe spot
      * the page picks, unless the markers came up by themselves (a tap would
-     * then clear the selection instead).
+     * then clear the selection).
      */
     private fun showMarkersAfterDrive() {
         val generation = lpGeneration
@@ -1225,7 +1231,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
             if (handlesShowing()) return@postDelayed
             try {
                 webView.evaluateJavascript(
-                    "window.__stChatTapPoint ? window.__stChatTapPoint() : '';"
+                    "window.__kiTavernChatTapPoint ? window.__kiTavernChatTapPoint() : '';"
                 ) { response ->
                     val parts = response?.trim()?.removeSurrounding("\"")?.split(',')
                     val x = parts?.getOrNull(0)?.toFloatOrNull()
@@ -1279,7 +1285,7 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         lpFedY = feed.y
         try {
             webView.evaluateJavascript(
-                "window.__stDropdownDragTo && window.__stDropdownDragTo(" +
+                "window.__kiTavernPageDragTo && window.__kiTavernPageDragTo(" +
                 "${screenToCssX(lpFedX)},${screenToCssY(lpFedY)});", null
             )
         } catch (_: RuntimeException) { }
@@ -1290,15 +1296,14 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
         val release = PendingRelease(event.actionMasked, event.eventTime)
         if (lpPageDriven) {
             if (dragIsChat && event.actionMasked == MotionEvent.ACTION_UP) {
-                // The page may still be sweeping the selection's end toward
-                // the finger: have it put the end at the finger first, and only
-                // then end Chromium's touch. Ending the touch first left just
-                // the pressed word selected when the finger lifted mid-sweep.
+                // The page may still be sweeping the end toward the finger: have
+                // it put the end at the finger first, then end Chromium's touch
+                // (the other way round left only the pressed word selected).
                 lpPendingRelease = release
                 val generation = lpGeneration
                 try {
                     webView.evaluateJavascript(
-                        "window.__stChatDriveFlush && window.__stChatDriveFlush();"
+                        "window.__kiTavernChatDriveFlush && window.__kiTavernChatDriveFlush();"
                     ) { _ ->
                         if (generation == lpGeneration && lpPendingRelease === release) {
                             lpFinishDriven(release)
@@ -1453,9 +1458,9 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                 lpScrolled = true
                 try {
                     webView.evaluateJavascript(
-                        if (lpPageDriven) "window.__stAutoScrollStep && window.__stAutoScrollStep(" +
+                        if (lpPageDriven) "window.__kiTavernAutoScrollStep && window.__kiTavernAutoScrollStep(" +
                             "$delta,${screenToCssX(lpFedX)},${screenToCssY(lpFedY)});"
-                        else "window.__stAutoScrollStep && window.__stAutoScrollStep($delta,NaN,NaN);"
+                        else "window.__kiTavernAutoScrollStep && window.__kiTavernAutoScrollStep($delta,NaN,NaN);"
                     ) { _ ->
                         if (generation == lpGeneration) {
                             lpPendingSteps = (lpPendingSteps - 1).coerceAtLeast(0)

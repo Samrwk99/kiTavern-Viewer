@@ -2,6 +2,9 @@ package com.shinydiscoballsdev.kifossk
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
+import android.view.Gravity
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +19,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -30,6 +34,8 @@ class SettingsFragment : Fragment() {
     private lateinit var switchKeepAlive: SwitchCompat
     private lateinit var switchKeepPageAfterSwipe: SwitchCompat
     private lateinit var switchShowNotification: SwitchCompat
+    private lateinit var switchMultipleTabs: SwitchCompat
+    private lateinit var switchCompactTabs: SwitchCompat
     private lateinit var switchAutoFocusChatInput: SwitchCompat
     private lateinit var spinnerOrientation: Spinner
     private lateinit var spinnerTheme: Spinner
@@ -65,27 +71,51 @@ class SettingsFragment : Fragment() {
     var onCloseApp: (() -> Unit)? = null
     var onSettingsChanged: (() -> Unit)? = null
 
+    // ---- Tabs (MainActivity owns them; this only shows the list) ----
+    data class TabInfo(val id: Int, val title: String, val active: Boolean)
+    var tabsProvider: (() -> List<TabInfo>)? = null
+    var onSwitchTab: ((Int) -> Unit)? = null
+    var onNewTab: (() -> Unit)? = null
+    var onCloseTab: ((Int) -> Unit)? = null
+    var onMultipleTabsChanged: ((Boolean) -> Unit)? = null
+    private var tabsSection: View? = null
+    private var tabsList: LinearLayout? = null
+    private var rowTabs: View? = null
+    private var textTabsSummary: TextView? = null
+    private var tabsPageList: LinearLayout? = null
+    private var newTabButtons: List<Button> = emptyList()
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        // The main settings page, with the Saved Credentials page over it
-        // (hidden until opened).
+        // The main settings page, with the Saved Credentials and Tabs pages
+        // over it (hidden until opened).
         val root = FrameLayout(inflater.context)
         root.addView(inflater.inflate(R.layout.fragment_settings, root, false))
         root.addView(inflater.inflate(R.layout.fragment_saved_credentials, root, false))
+        root.addView(inflater.inflate(R.layout.fragment_tabs, root, false))
         return root
     }
 
     private var credentialsPage: View? = null
+    private var tabsPage: View? = null
 
-    private fun isSubPageOpen(): Boolean = credentialsPage?.visibility == View.VISIBLE
+    // The sub-page currently open over the main settings page, if any.
+    private fun openPage(): View? =
+        listOfNotNull(credentialsPage, tabsPage).firstOrNull { it.visibility == View.VISIBLE }
 
-    private fun openSubPage() {
-        val page = credentialsPage ?: return
+    private fun isSubPageOpen(): Boolean = openPage() != null
+
+    // Leaving a sub-page: Saved Credentials hides shown passwords and locks again.
+    private fun onLeavePage(page: View) {
+        if (page === credentialsPage) savedLogins?.onLeave()
+    }
+
+    private fun openSubPage(page: View) {
         if (isSubPageOpen()) return
-        savedLogins?.refresh()
+        if (page === credentialsPage) savedLogins?.refresh()
         page.animate().cancel()
         page.visibility = View.VISIBLE
         page.translationX = (view?.width ?: page.width).toFloat()
@@ -93,11 +123,10 @@ class SettingsFragment : Fragment() {
             .setInterpolator(DecelerateInterpolator()).start()
     }
 
-    /** Back from Saved Credentials to the main settings page. False if it wasn't open. */
+    /** Back from a sub-page to the main settings page. False if none was open. */
     fun closeSubPage(): Boolean {
-        val page = credentialsPage ?: return false
-        if (!isSubPageOpen()) return false
-        savedLogins?.onLeave()
+        val page = openPage() ?: return false
+        onLeavePage(page)
         page.animate().cancel()
         page.animate().translationX(page.width.toFloat()).setDuration(200)
             .setInterpolator(DecelerateInterpolator())
@@ -117,6 +146,8 @@ class SettingsFragment : Fragment() {
         switchKeepAlive = view.findViewById(R.id.switchKeepAlive)
         switchKeepPageAfterSwipe = view.findViewById(R.id.switchKeepPageAfterSwipe)
         switchShowNotification = view.findViewById(R.id.switchShowNotification)
+        switchMultipleTabs = view.findViewById(R.id.switchMultipleTabs)
+        switchCompactTabs = view.findViewById(R.id.switchCompactTabs)
         switchAutoFocusChatInput = view.findViewById(R.id.switchAutoFocusChatInput)
         spinnerOrientation = view.findViewById(R.id.spinnerOrientation)
         spinnerTheme = view.findViewById(R.id.spinnerTheme)
@@ -153,6 +184,21 @@ class SettingsFragment : Fragment() {
 
         switchKeepPageAfterSwipe.setOnCheckedChangeListener { _, enabled ->
             KioskPrefs.setKeepPageAfterSwipe(ctx, enabled)
+        }
+
+        switchMultipleTabs.isChecked = KioskPrefs.getMultipleTabs(ctx)
+        switchCompactTabs.isChecked = KioskPrefs.getCompactTabsList(ctx)
+        switchCompactTabs.isEnabled = switchMultipleTabs.isChecked
+        switchMultipleTabs.setOnCheckedChangeListener { _, enabled ->
+            KioskPrefs.setMultipleTabs(ctx, enabled)
+            switchCompactTabs.isEnabled = enabled
+            // Off: the other tabs close, only the one on screen stays.
+            onMultipleTabsChanged?.invoke(enabled)
+            refreshTabs()
+        }
+        switchCompactTabs.setOnCheckedChangeListener { _, compact ->
+            KioskPrefs.setCompactTabsList(ctx, compact)
+            refreshTabs()
         }
 
         switchShowNotification.setOnCheckedChangeListener { _, showDetails ->
@@ -235,8 +281,21 @@ class SettingsFragment : Fragment() {
         updateExternalBrowserPreference()
 
         credentialsPage = view.findViewById(R.id.savedCredentialsPage)
-        view.findViewById<View>(R.id.rowSavedCredentials).setOnClickListener { openSubPage() }
+        view.findViewById<View>(R.id.rowSavedCredentials).setOnClickListener {
+            credentialsPage?.let(::openSubPage)
+        }
         view.findViewById<View>(R.id.buttonCredentialsBack).setOnClickListener { closeSubPage() }
+
+        tabsPage = view.findViewById(R.id.tabsPage)
+        tabsSection = view.findViewById(R.id.tabsSection)
+        tabsList = view.findViewById(R.id.tabsList)
+        rowTabs = view.findViewById(R.id.rowTabs)
+        textTabsSummary = view.findViewById(R.id.textTabsSummary)
+        tabsPageList = view.findViewById(R.id.tabsPageList)
+        newTabButtons = listOf(view.findViewById(R.id.buttonNewTab), view.findViewById(R.id.buttonNewTabPage))
+        newTabButtons.forEach { it.setOnClickListener { onNewTab?.invoke() } }
+        rowTabs?.setOnClickListener { tabsPage?.let(::openSubPage) }
+        view.findViewById<View>(R.id.buttonTabsBack).setOnClickListener { closeSubPage() }
 
         savedLogins = SavedLoginsSection(ctx, view) { intent, onResult ->
             unlockResult = onResult
@@ -254,7 +313,100 @@ class SettingsFragment : Fragment() {
         val background = if (KioskPrefs.getTheme(ctx) == "light") 0xFFF5F5F5.toInt() else 0xFF1A1A2E.toInt()
         view.setBackgroundColor(background)
         credentialsPage?.setBackgroundColor(background)
+        tabsPage?.setBackgroundColor(background)
         updateBatteryStatus(ctx)
+        refreshTabs()
+    }
+
+    /**
+     * Shows the open tabs: at the top of settings, or (Compact tabs list) as a
+     * "Tabs" row opening the Tabs page. Hidden while multiple tabs are off.
+     * Called again by MainActivity whenever the tabs or their names change.
+     */
+    fun refreshTabs() {
+        val ctx = context ?: return
+        val list = tabsList ?: return
+        val enabled = KioskPrefs.getMultipleTabs(ctx)
+        val compact = KioskPrefs.getCompactTabsList(ctx)
+        tabsSection?.visibility = if (enabled && !compact) View.VISIBLE else View.GONE
+        rowTabs?.visibility = if (enabled && compact) View.VISIBLE else View.GONE
+        // The Tabs page no longer applies: leave it at once.
+        tabsPage?.let { page ->
+            if ((!enabled || !compact) && page.visibility == View.VISIBLE) {
+                page.animate().cancel()
+                page.visibility = View.GONE
+                page.translationX = 0f
+            }
+        }
+        val tabs = if (enabled) tabsProvider?.invoke().orEmpty() else emptyList()
+        for (target in listOfNotNull(list, tabsPageList)) {
+            target.removeAllViews()
+            for (tab in tabs) target.addView(tabRow(ctx, tab, closable = tabs.size > 1))
+        }
+        newTabButtons.forEach { it.isEnabled = tabs.size < MainActivity.MAX_TABS }
+        val current = tabs.firstOrNull { it.active }?.title
+        textTabsSummary?.text = if (current != null) "${tabs.size} open · $current" else "${tabs.size} open"
+    }
+
+    // One tab in the list: a dot and highlight on the tab on screen, its name,
+    // and ✕ to close it (not on the last tab). Tapping it switches to it.
+    private fun tabRow(ctx: Context, tab: TabInfo, closable: Boolean): View {
+        val dp = resources.displayMetrics.density
+        val accent = 0xFF6D4AFF.toInt()
+        val light = KioskPrefs.getTheme(ctx) == "light"
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (48 * dp).toInt()
+            setPadding((12 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+            isClickable = true
+            isFocusable = true
+            background = if (tab.active) GradientDrawable().apply {
+                cornerRadius = 6 * dp
+                setColor(if (light) 0x1F6D4AFF else 0x2E6D4AFF)
+            } else {
+                TypedValue().let { value ->
+                    ctx.theme.resolveAttribute(android.R.attr.selectableItemBackground, value, true)
+                    androidx.core.content.ContextCompat.getDrawable(ctx, value.resourceId)
+                }
+            }
+            contentDescription = if (tab.active) "${tab.title} (current tab)" else tab.title
+            setOnClickListener { onSwitchTab?.invoke(tab.id) }
+        }
+        row.addView(View(ctx).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (tab.active) accent else 0)
+            }
+        }, LinearLayout.LayoutParams((8 * dp).toInt(), (8 * dp).toInt()).apply {
+            marginEnd = (12 * dp).toInt()
+        })
+        row.addView(TextView(ctx).apply {
+            text = tab.title
+            textSize = 16f
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            if (tab.active) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (closable) {
+            row.addView(TextView(ctx).apply {
+                text = "✕"
+                textSize = 18f
+                gravity = Gravity.CENTER
+                contentDescription = "Close ${tab.title}"
+                TypedValue().let { value ->
+                    ctx.theme.resolveAttribute(android.R.attr.textColorSecondary, value, true)
+                    setTextColor(androidx.core.content.ContextCompat.getColorStateList(ctx, value.resourceId))
+                }
+                TypedValue().let { value ->
+                    ctx.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, value, true)
+                    background = androidx.core.content.ContextCompat.getDrawable(ctx, value.resourceId)
+                }
+                isClickable = true
+                setOnClickListener { onCloseTab?.invoke(tab.id) }
+            }, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()))
+        }
+        return row
     }
 
     fun onBackPressed(): Boolean {
@@ -269,7 +421,8 @@ class SettingsFragment : Fragment() {
                 startX = event.rawX
                 startY = event.rawY
                 isDragging = false
-                if (isSubPageOpen()) credentialsPage?.animate()?.cancel()
+                val page = openPage()
+                if (page != null) page.animate().cancel()
                 else view?.animate()?.cancel()
             }
 
@@ -280,20 +433,22 @@ class SettingsFragment : Fragment() {
                     isDragging = true
                 }
                 if (isDragging) {
-                    // Saved Credentials open: it follows the finger rightwards
-                    // only (swiping it away goes back to settings).
-                    if (isSubPageOpen()) credentialsPage?.translationX = deltaX.coerceAtLeast(0f)
+                    // A sub-page open: it follows the finger rightwards only
+                    // (swiping it away goes back to settings).
+                    val page = openPage()
+                    if (page != null) page.translationX = deltaX.coerceAtLeast(0f)
                     else view?.translationX = deltaX
                     return true
                 }
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (isDragging && isSubPageOpen()) {
-                    val page = credentialsPage ?: return false
+                val subPage = openPage()
+                if (isDragging && subPage != null) {
+                    val page = subPage
                     val deltaX = event.rawX - startX
                     if (deltaX > swipeThreshold) {
-                        savedLogins?.onLeave()
+                        onLeavePage(page)
                         page.animate().translationX(page.width.toFloat()).setDuration(200)
                             .setInterpolator(DecelerateInterpolator())
                             .withEndAction {
@@ -441,6 +596,13 @@ class SettingsFragment : Fragment() {
         savedLogins?.onLeave(force = true)
         savedLogins = null
         credentialsPage = null
+        tabsPage = null
+        tabsSection = null
+        tabsList = null
+        rowTabs = null
+        textTabsSummary = null
+        tabsPageList = null
+        newTabButtons = emptyList()
         super.onDestroyView()
     }
 }
