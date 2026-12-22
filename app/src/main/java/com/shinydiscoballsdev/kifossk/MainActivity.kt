@@ -1145,8 +1145,12 @@ class MainActivity : AppCompatActivity() {
                     "window.__kiTavernKeyboardLift.setOcclusion(0, ${previous.view.height});", null
             )
             previous.view.visibility = View.INVISIBLE
+            // Only the tab on screen hears about keyboard changes, so the one
+            // being hidden would go on thinking the keyboard is up.
+            previous.selectionAutoScroller.onKeyboardChanged(false)
         }
         activeTab = tab
+        tab.selectionAutoScroller.onKeyboardChanged(keyboardIsVisible)
         tab.selectionAutoScroller.isActiveTab = true
         tab.view.visibility = View.VISIBLE
         invalidateKeyboardLift()
@@ -1157,6 +1161,7 @@ class MainActivity : AppCompatActivity() {
     // Closes a tab for good (never the last one; see closeTab).
     private fun destroyTab(tab: PageTab) {
         tab.selectionAutoScroller.close()
+        blobBridgeOf(tab.view)?.close()
         try {
             tab.view.stopLoading()
             (tab.view.parent as? ViewGroup)?.removeView(tab.view)
@@ -1294,7 +1299,13 @@ class MainActivity : AppCompatActivity() {
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
-        view.addJavascriptInterface(blobDownloader, "KiTavernBlobDownloader")
+        // Kept with the WebView, so its downloads stay its own after a theme
+        // change, rotation or swipe-away.
+        if (blobBridgeOf(view) == null) {
+            val bridge = BlobPageBridge(blobDownloader)
+            view.setTag(R.id.kitavern_blob_bridge, bridge)
+            view.addJavascriptInterface(bridge, "KiTavernBlobDownloader")
+        }
         // Reuse the bridge with retained WebViews (rotation does not re-inject
         // JavaScript interfaces into an already-loaded page).
         val scrollbarBridge = (view.tag as? ScrollbarTouchBridge)
@@ -1512,6 +1523,7 @@ class MainActivity : AppCompatActivity() {
                 tab?.selectionAutoScroller?.onNavigationStarted()
                 scrollbarBridge.bounds = null
                 super.onPageStarted(view, url, favicon)
+                if (view != null) cancelDownloadsOfLeftPage(view)
                 if (tab != null) {
                     // Only ping when the local fallback has fully loaded and is idle.
                     tab.mainFrameLoading = true
@@ -1530,6 +1542,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (view != null) {
+                    cancelDownloadsOfLeftPage(view)
                     injectBlobInterceptor(view)
                     installPageScripts(view)
                     installDebugHeartbeat(view)
@@ -1929,6 +1942,29 @@ class MainActivity : AppCompatActivity() {
         settingsFragment?.refreshTabs()
     }
 
+    private fun blobBridgeOf(view: WebView): BlobPageBridge? =
+        view.getTag(R.id.kitavern_blob_bridge) as? BlobPageBridge
+
+    /**
+     * Cancels this tab's unfinished downloads whose page is gone (reloaded or
+     * navigated away). The page now showing is asked which ones it is still
+     * sending, because a page start alone isn't proof: a link that turns out
+     * to be a download can report one too, and the old page stays. Called at
+     * page start and again at page finish, by when any change has happened.
+     */
+    private fun cancelDownloadsOfLeftPage(view: WebView) {
+        val bridge = blobBridgeOf(view) ?: return
+        val open = bridge.unfinishedDownloads()
+        if (open.isEmpty()) return
+        view.evaluateJavascript(
+            "Object.keys(window.__kiTavernBlobTransfers || {}).join(',');"
+        ) { result ->
+            if (result == null || result == "null") return@evaluateJavascript
+            val stillSending = result.trim('"').split(',').toSet()
+            bridge.cancelDownloads(open - stillSending)
+        }
+    }
+
     private fun handleBlobDownload(targetView: WebView?, blobUrl: String) {
         val quotedUrl = JSONObject.quote(blobUrl)
         targetView?.evaluateJavascript(
@@ -1971,6 +2007,8 @@ class MainActivity : AppCompatActivity() {
                 if (window.__kiTavernBlobInterceptorInstalled) return;
                 window.__kiTavernBlobInterceptorInstalled = true;
                 window.__kiTavernBlobRegistry = window.__kiTavernBlobRegistry || {};
+                // Tokens of the downloads this page is still sending.
+                var transfers = window.__kiTavernBlobTransfers = {};
 
                 var create = URL.createObjectURL;
                 URL.createObjectURL = function(blob) {
@@ -1990,11 +2028,16 @@ class MainActivity : AppCompatActivity() {
                     var token = KiTavernBlobDownloader.beginDownload(blob.type || 'application/octet-stream',
                         filename || 'download');
                     if (!token) return;
+                    transfers[token] = true;
                     var offset = 0;
                     var chunkSize = 192 * 1024;
-                    function abort() { KiTavernBlobDownloader.cancelDownload(token); }
+                    function abort() {
+                        delete transfers[token];
+                        KiTavernBlobDownloader.cancelDownload(token);
+                    }
                     function next() {
                         if (offset >= blob.size) {
+                            delete transfers[token];
                             KiTavernBlobDownloader.finishDownload(token);
                             return;
                         }

@@ -21,6 +21,7 @@ import androidx.appcompat.app.AlertDialog
  * even if the user changes that default later in Android settings.
  */
 internal object ExternalBrowserLauncher {
+    // Saved in settings as the chosen "app": don't change the value.
     private const val SYSTEM_DEFAULT = "__kitavern_system_default_browser__"
     private data class AppChoice(val packageName: String, val label: String, val isBrowser: Boolean)
     private data class LinkChoice(val packageName: String?, val label: String)
@@ -146,10 +147,8 @@ internal object ExternalBrowserLauncher {
     }
 
     /**
-     * Native single-choice rows with each installed app's real launcher icon.
-     * The default-browser row shows the icon of Android's current default.
-     * This changes presentation only; it does not change candidate discovery,
-     * intent routing, saved choices, or Just once / Always behavior.
+     * Single-choice rows with each app's launcher icon; the default-browser
+     * row shows the icon of Android's current default browser.
      */
     private fun iconChoicesAdapter(context: Context, choices: List<LinkChoice>): ArrayAdapter<String> {
         val labels = choices.map { it.label }

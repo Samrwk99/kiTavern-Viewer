@@ -130,10 +130,8 @@ internal class FindOnPageWebView(context: Context) : WebView(context) {
             } else {
                 super.onGetContentRect(mode, view, outRect)
             }
-            // Asked where to put the toolbar, i.e. it's about to be shown or
-            // moved: during a hold-and-drag, hide it before it's drawn. (Hiding
-            // only after onCreateActionMode, a frame later, let a toolbar that
-            // Chromium kept re-creating flash on screen at the start of a drag.)
+            // About to show or move the toolbar: during a hold-and-drag, hide it
+            // before it's drawn (hiding it a frame later let it flash).
             keepHidden(mode)
         }
 

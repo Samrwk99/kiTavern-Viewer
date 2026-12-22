@@ -19,9 +19,10 @@ import java.io.OutputStream
 import java.util.UUID
 
 /**
- * Small, sequential, chunked bridge for WebView Blob downloads. It avoids
+ * Saves WebView Blob downloads, sent in small sequential chunks. It avoids
  * holding a complete downloaded Blob in an Android byte array/Base64 string.
- * JS calls are made on a private WebView thread; all mutable state is guarded.
+ * Shared by all tabs; pages reach it through their own BlobPageBridge, whose
+ * calls arrive on a private WebView thread, so all mutable state is guarded.
  */
 class BlobDownloaderInterface(context: Context) {
     private val appContext = context.applicationContext
@@ -34,6 +35,7 @@ class BlobDownloaderInterface(context: Context) {
         val mimeType: String,
         val mediaUri: Uri?,
         val file: File?,
+        val owner: Any?,
         var lastActivityMs: Long = System.currentTimeMillis()
     )
 
@@ -44,10 +46,12 @@ class BlobDownloaderInterface(context: Context) {
         private const val STALE_TRANSFER_MS = 15 * 60 * 1000L
     }
 
-    /** Begin a download. Return an opaque token, or an empty string on failure. */
-    @JavascriptInterface
+    /**
+     * Begin a download. Return an opaque token, or an empty string on failure.
+     * owner: the page it belongs to (its BlobPageBridge), null for the app itself.
+     */
     @Synchronized
-    fun beginDownload(mimeType: String, filename: String): String {
+    fun beginDownload(mimeType: String, filename: String, owner: Any? = null): String {
         cleanStaleTransfers()
         if (transfers.size >= MAX_TRANSFERS) {
             Log.w(TAG, "Too many simultaneous Blob transfers")
@@ -87,7 +91,7 @@ class BlobDownloaderInterface(context: Context) {
                 stream = FileOutputStream(file)
             }
             val token = UUID.randomUUID().toString()
-            transfers[token] = Transfer(stream, safeFilename, safeMime, mediaUri, file)
+            transfers[token] = Transfer(stream, safeFilename, safeMime, mediaUri, file, owner)
             token
         } catch (e: Exception) {
             Log.e(TAG, "Unable to begin Blob download", e)
@@ -98,7 +102,6 @@ class BlobDownloaderInterface(context: Context) {
         }
     }
 
-    @JavascriptInterface
     @Synchronized
     fun appendChunk(token: String, base64Chunk: String): Boolean {
         val transfer = transfers[token] ?: return false
@@ -118,7 +121,6 @@ class BlobDownloaderInterface(context: Context) {
         }
     }
 
-    @JavascriptInterface
     @Synchronized
     fun finishDownload(token: String) {
         val transfer = transfers.remove(token) ?: return
@@ -143,7 +145,6 @@ class BlobDownloaderInterface(context: Context) {
         }
     }
 
-    @JavascriptInterface
     @Synchronized
     fun cancelDownload(token: String) {
         transfers.remove(token)?.let(::removeIncomplete)
@@ -155,10 +156,29 @@ class BlobDownloaderInterface(context: Context) {
         transfers.keys.toList().forEach(::cancelDownload)
     }
 
+    /** The unfinished downloads of one page. */
+    @Synchronized
+    fun unfinishedDownloads(owner: Any): Set<String> =
+        transfers.filterValues { it.owner === owner }.keys.toSet()
+
+    /** Cancels these downloads if they're still unfinished, and says so once. */
+    @Synchronized
+    fun cancelUnfinished(tokens: Set<String>) {
+        val unfinished = tokens.filter { it in transfers }
+        if (unfinished.isEmpty()) return
+        unfinished.forEach(::cancelDownload)
+        // One message, also when several tabs close together.
+        mainHandler.removeCallbacks(cancelledMessage)
+        mainHandler.post(cancelledMessage)
+    }
+
+    private val cancelledMessage = Runnable {
+        Toast.makeText(appContext, "Download cancelled", Toast.LENGTH_SHORT).show()
+    }
+
     // Support data: URLs without allocating a second full encoded or decoded copy.
-    @JavascriptInterface
-    fun downloadBase64(base64Data: String, mimeType: String, filename: String) {
-        val token = beginDownload(mimeType, filename)
+    fun downloadBase64(base64Data: String, mimeType: String, filename: String, owner: Any? = null) {
+        val token = beginDownload(mimeType, filename, owner)
         if (token.isEmpty()) return
         try {
             // 256 KiB is divisible by four, so individual Base64 blocks decode safely.
@@ -205,5 +225,45 @@ class BlobDownloaderInterface(context: Context) {
 
     private fun showToast(message: String) {
         mainHandler.post { Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show() }
+    }
+}
+
+/**
+ * What one page sees as window.KiTavernBlobDownloader. Marks its downloads as
+ * its own, so closing or reloading that page cancels them and no others.
+ */
+class BlobPageBridge(private val downloads: BlobDownloaderInterface) {
+    private var closed = false
+
+    @JavascriptInterface
+    fun beginDownload(mimeType: String, filename: String): String = synchronized(downloads) {
+        // A last call from a page whose tab has just closed.
+        if (closed) "" else downloads.beginDownload(mimeType, filename, this)
+    }
+
+    @JavascriptInterface
+    fun appendChunk(token: String, base64Chunk: String): Boolean =
+        downloads.appendChunk(token, base64Chunk)
+
+    @JavascriptInterface
+    fun finishDownload(token: String) = downloads.finishDownload(token)
+
+    @JavascriptInterface
+    fun cancelDownload(token: String) = downloads.cancelDownload(token)
+
+    @JavascriptInterface
+    fun downloadBase64(base64Data: String, mimeType: String, filename: String) {
+        if (synchronized(downloads) { closed }) return
+        downloads.downloadBase64(base64Data, mimeType, filename, this)
+    }
+
+    fun unfinishedDownloads(): Set<String> = downloads.unfinishedDownloads(this)
+
+    fun cancelDownloads(tokens: Set<String>) = downloads.cancelUnfinished(tokens)
+
+    /** The tab is closing for good: cancel what it was still sending. */
+    fun close() = synchronized(downloads) {
+        closed = true
+        cancelDownloads(unfinishedDownloads())
     }
 }

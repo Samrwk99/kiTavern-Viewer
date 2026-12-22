@@ -62,7 +62,7 @@ class KeepAliveService : Service() {
         // START_STICKY can restart the service with a null Intent. Always re-read the setting.
         if (!KioskPrefs.getKeepAlive(this)) {
             releaseWakeLock()
-            stopForeground(true)
+            stopForeground(Service.STOP_FOREGROUND_REMOVE)
             stopSelfResult(startId)
             return START_NOT_STICKY
         }

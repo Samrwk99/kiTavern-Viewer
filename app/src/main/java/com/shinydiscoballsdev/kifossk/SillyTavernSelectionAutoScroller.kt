@@ -175,6 +175,9 @@ class SillyTavernSelectionAutoScroller(private val webView: WebView) {
                     if (view.isAttachedToWindow) view.setOnTouchListener(null)
                 }
                 hooked.clear()
+            } else if (!closed && pageReady) {
+                // A selection made before switching away may still have markers.
+                requestScanBurst()
             }
         }
 
