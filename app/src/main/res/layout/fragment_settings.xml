@@ -294,6 +294,23 @@
             android:textColor="?android:attr/textColorHint"
             android:layout_marginTop="4dp"/>
 
+        <!-- Greyed out (disabled) while Keep Alive is off. -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchSleepWhenIdle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="Let phone sleep when idle"
+            android:layout_marginTop="8dp"/>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Saves battery. Replies and extensions still finish with the screen off. (Recommended)"
+            android:textSize="12sp"
+            android:textColor="?android:attr/textColorHint"
+            android:layout_marginTop="4dp"/>
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

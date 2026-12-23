@@ -924,7 +924,10 @@ class MainActivity : AppCompatActivity() {
         if (requestedOrientation != wantedOrientation) requestedOrientation = wantedOrientation
 
         updateKeyboardStartupMode()
-        for (tab in tabs) updateChatFocusPolicy(tab.view)
+        for (tab in tabs) {
+            updateChatFocusPolicy(tab.view)
+            installBusyWatcher(tab.view)
+        }
 
         if (KioskPrefs.getScreenOn(this)) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1093,12 +1096,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     // The page scripts the app adds (keyboard lift, chat box focus, scroll bar
-    // drag, selection assist). Each skips pages that aren't SillyTavern.
+    // drag, selection assist, request watcher). Each skips pages that aren't
+    // SillyTavern.
     private fun installPageScripts(view: WebView) {
         installKeyboardLift(view)
         updateChatFocusPolicy(view)
         installScrollbarDrag(view)
         installSelectionScript(view)
+        installBusyWatcher(view)
     }
 
     /** A new tab with a fresh WebView (nothing loaded yet). */
@@ -1162,6 +1167,7 @@ class MainActivity : AppCompatActivity() {
     private fun destroyTab(tab: PageTab) {
         tab.selectionAutoScroller.close()
         blobBridgeOf(tab.view)?.close()
+        busyBridgeOf(tab.view)?.close()
         try {
             tab.view.stopLoading()
             (tab.view.parent as? ViewGroup)?.removeView(tab.view)
@@ -1305,6 +1311,11 @@ class MainActivity : AppCompatActivity() {
             val bridge = BlobPageBridge(blobDownloader)
             view.setTag(R.id.kitavern_blob_bridge, bridge)
             view.addJavascriptInterface(bridge, "KiTavernBlobDownloader")
+        }
+        if (busyBridgeOf(view) == null) {
+            val bridge = BusyPageBridge()
+            view.setTag(R.id.kitavern_busy_bridge, bridge)
+            view.addJavascriptInterface(bridge, "KiTavernBusy")
         }
         // Reuse the bridge with retained WebViews (rotation does not re-inject
         // JavaScript interfaces into an already-loaded page).
@@ -1523,7 +1534,11 @@ class MainActivity : AppCompatActivity() {
                 tab?.selectionAutoScroller?.onNavigationStarted()
                 scrollbarBridge.bounds = null
                 super.onPageStarted(view, url, favicon)
-                if (view != null) cancelDownloadsOfLeftPage(view)
+                WakeLockKeeper.noteActivity()
+                if (view != null) {
+                    cancelDownloadsOfLeftPage(view)
+                    forgetRequestsOfLeftPage(view)
+                }
                 if (tab != null) {
                     // Only ping when the local fallback has fully loaded and is idle.
                     tab.mainFrameLoading = true
@@ -1541,8 +1556,10 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                WakeLockKeeper.noteActivity()
                 if (view != null) {
                     cancelDownloadsOfLeftPage(view)
+                    forgetRequestsOfLeftPage(view)
                     injectBlobInterceptor(view)
                     installPageScripts(view)
                     installDebugHeartbeat(view)
@@ -1914,6 +1931,7 @@ class MainActivity : AppCompatActivity() {
         retainedDownloadBridge?.cancelAllDownloads()
         val wasActive = deadTab != null && hasWebView && deadTab === activeTab
         if (deadTab != null) deadTab.selectionAutoScroller.close()
+        busyBridgeOf(deadWebView)?.close()
         (deadWebView.parent as? ViewGroup)?.removeView(deadWebView)
         try {
             deadWebView.destroy()
@@ -1962,6 +1980,36 @@ class MainActivity : AppCompatActivity() {
             if (result == null || result == "null") return@evaluateJavascript
             val stillSending = result.trim('"').split(',').toSet()
             bridge.cancelDownloads(open - stillSending)
+        }
+    }
+
+    private fun busyBridgeOf(view: WebView): BusyPageBridge? =
+        view.getTag(R.id.kitavern_busy_bridge) as? BusyPageBridge
+
+    /**
+     * "Let phone sleep when idle": has the page report its open requests, which
+     * hold the wake lock (see WakeLockKeeper). Not installed while that's off.
+     */
+    private fun installBusyWatcher(view: WebView) {
+        if (!KioskPrefs.getSleepWhenIdle(this) || !UrlValidator.isValid(view.url)) return
+        val bridge = busyBridgeOf(view) ?: return
+        try {
+            val script = assets.open("busy_watcher.js").bufferedReader().use { it.readText() }
+            view.evaluateJavascript("$script('${bridge.newDocument()}');") { result ->
+                if (result != null && result != "null") bridge.showing(result.trim('"'))
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not install the request watcher", e)
+        }
+    }
+
+    // Forgets requests of a page that is gone. The page now showing is asked
+    // who it is, for the same reason as in cancelDownloadsOfLeftPage.
+    private fun forgetRequestsOfLeftPage(view: WebView) {
+        val bridge = busyBridgeOf(view) ?: return
+        if (!bridge.hasRequests()) return
+        view.evaluateJavascript("window.__kiTavernBusyDocument || '';") { result ->
+            if (result != null && result != "null") bridge.showing(result.trim('"'))
         }
     }
 

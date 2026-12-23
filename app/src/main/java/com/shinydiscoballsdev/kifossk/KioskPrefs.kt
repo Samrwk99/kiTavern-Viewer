@@ -134,6 +134,17 @@ object KioskPrefs {
         getInstance(context).edit().putBoolean("keep_page_after_swipe", value).apply()
     }
 
+    /**
+     * Let phone sleep when idle: hold the wake lock only while a page is
+     * waiting for something, not all the time Keep Alive is on (default on).
+     */
+    fun getSleepWhenIdle(context: Context): Boolean =
+        getInstance(context).getBoolean("sleep_when_idle", true)
+
+    fun setSleepWhenIdle(context: Context, value: Boolean) {
+        getInstance(context).edit().putBoolean("sleep_when_idle", value).apply()
+    }
+
     /** Enable multiple tabs (default off: one page, no tabs list). */
     fun getMultipleTabs(context: Context): Boolean =
         getInstance(context).getBoolean("multiple_tabs", false)
