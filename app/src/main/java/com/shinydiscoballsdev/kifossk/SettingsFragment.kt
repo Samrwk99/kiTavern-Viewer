@@ -147,8 +147,6 @@ class SettingsFragment : Fragment() {
         switchKeepAlive = view.findViewById(R.id.switchKeepAlive)
         switchKeepPageAfterSwipe = view.findViewById(R.id.switchKeepPageAfterSwipe)
         switchSleepWhenIdle = view.findViewById(R.id.switchSleepWhenIdle)
-        // Test build only.
-        view.findViewById<View>(R.id.buttonWakeLockLog).setOnClickListener { showWakeLockLog(it.context) }
         switchShowNotification = view.findViewById(R.id.switchShowNotification)
         switchMultipleTabs = view.findViewById(R.id.switchMultipleTabs)
         switchCompactTabs = view.findViewById(R.id.switchCompactTabs)
@@ -329,22 +327,6 @@ class SettingsFragment : Fragment() {
         tabsPage?.setBackgroundColor(background)
         updateBatteryStatus(ctx)
         refreshTabs()
-    }
-
-    // Test build only: what kept the phone awake.
-    private fun showWakeLockLog(ctx: Context) {
-        val log = WakeLockLog.text()
-        val dialog = androidx.appcompat.app.AlertDialog.Builder(ctx)
-            .setTitle("Wake lock log")
-            .setMessage(log)
-            .setPositiveButton("Copy") { _, _ ->
-                (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
-                    .setPrimaryClip(android.content.ClipData.newPlainText("Wake lock log", log))
-            }
-            .setNeutralButton("Clear") { _, _ -> WakeLockLog.clear() }
-            .setNegativeButton("Close", null)
-            .show()
-        dialog.findViewById<TextView>(android.R.id.message)?.textSize = 12f
     }
 
     /**

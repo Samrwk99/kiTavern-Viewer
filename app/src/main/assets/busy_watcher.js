@@ -51,8 +51,7 @@
         var place = url.origin + url.pathname, reported = false, answered = false;
         function report() {
             reported = true;
-            bridge.started(documentId, key,
-                (url.origin === location.origin ? '' : url.host) + url.pathname);
+            bridge.started(documentId, key);
         }
         if (unreachable.has(place)) uncounted.set(report, url.origin); else report();
         return {
@@ -73,7 +72,7 @@
                 uncounted.delete(report);
                 if (how === 'failed' && !answered) unreachable.set(place, url.origin);
                 if (!reported) return;
-                try { bridge.ended(documentId, key, how); } catch (_) { }
+                try { bridge.ended(documentId, key); } catch (_) { }
             }
         };
     }

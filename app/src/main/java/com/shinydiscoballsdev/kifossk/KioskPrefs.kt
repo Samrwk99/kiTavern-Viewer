@@ -136,10 +136,10 @@ object KioskPrefs {
 
     /**
      * Let phone sleep when idle: hold the wake lock only while a page is
-     * waiting for something, not all the time Keep Alive is on (default off).
+     * waiting for something, not all the time Keep Alive is on (default on).
      */
     fun getSleepWhenIdle(context: Context): Boolean =
-        getInstance(context).getBoolean("sleep_when_idle", false)
+        getInstance(context).getBoolean("sleep_when_idle", true)
 
     fun setSleepWhenIdle(context: Context, value: Boolean) {
         getInstance(context).edit().putBoolean("sleep_when_idle", value).apply()

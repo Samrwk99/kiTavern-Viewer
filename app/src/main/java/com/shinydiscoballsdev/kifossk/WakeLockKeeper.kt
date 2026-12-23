@@ -27,10 +27,9 @@ object WakeLockKeeper {
     // A request that sends nothing for this long is taken to be stuck.
     const val STUCK_REQUEST_MS = 30 * 60_000L
 
-    private class Request(val path: String, var lastActive: Long)
-
     private val handler = Handler(Looper.getMainLooper())
-    private val requests = HashMap<BusyPageBridge, HashMap<String, Request>>()
+    // Each page's open requests, with when each last did something.
+    private val requests = HashMap<BusyPageBridge, HashMap<String, Long>>()
     private var lock: PowerManager.WakeLock? = null
     private var serviceContext: Context? = null
     private var idleSince = 0L
@@ -65,31 +64,28 @@ object WakeLockKeeper {
     }
 
     @Synchronized
-    internal fun started(page: BusyPageBridge, key: String, path: String) {
-        requests.getOrPut(page) { HashMap() }[key] = Request(path, now())
-        WakeLockLog.add("${page.name} start  $path")
+    internal fun started(page: BusyPageBridge, key: String) {
+        requests.getOrPut(page) { HashMap() }[key] = now()
         update()
     }
 
     @Synchronized
     internal fun active(page: BusyPageBridge, key: String) {
-        requests[page]?.get(key)?.lastActive = now()
+        requests[page]?.let { if (key in it) it[key] = now() }
     }
 
     @Synchronized
-    internal fun ended(page: BusyPageBridge, key: String, how: String) {
-        val request = requests[page]?.remove(key) ?: return
-        finished(page, request, how)
+    internal fun ended(page: BusyPageBridge, key: String) {
+        requests[page]?.remove(key) ?: return
+        idleSince = now()
         update()
     }
 
     /** Drops this page's requests whose key fails the test (its document is gone). */
     @Synchronized
-    internal fun keepOnly(page: BusyPageBridge, why: String, keep: (String) -> Boolean) {
+    internal fun keepOnly(page: BusyPageBridge, keep: (String) -> Boolean) {
         val open = requests[page] ?: return
-        for (key in open.keys.filterNot(keep)) {
-            finished(page, open.remove(key) ?: continue, why)
-        }
+        if (open.keys.retainAll(keep)) idleSince = now()
         update()
     }
 
@@ -98,11 +94,6 @@ object WakeLockKeeper {
 
     @Synchronized
     fun isHeld(): Boolean = lock?.isHeld == true
-
-    private fun finished(page: BusyPageBridge, request: Request, how: String) {
-        idleSince = now()
-        WakeLockLog.add("${page.name} $how  ${request.path}")
-    }
 
     private fun now() = SystemClock.elapsedRealtime()
 
@@ -113,31 +104,29 @@ object WakeLockKeeper {
         handler.removeCallbacks(recheck)
         val context = serviceContext
         if (context == null) {
-            release("Keep Alive stopped")
+            release()
             return
         }
         if (!KioskPrefs.getSleepWhenIdle(context)) {
-            acquire(context, "always on")
+            acquire(context)
             return
         }
         val now = now()
-        for ((page, open) in requests) {
-            for (key in open.filterValues { now - it.lastActive >= STUCK_REQUEST_MS }.keys) {
-                finished(page, open.remove(key) ?: continue, "stuck")
-            }
+        for (open in requests.values) {
+            if (open.values.removeAll { now - it >= STUCK_REQUEST_MS }) idleSince = now
         }
         requests.values.removeAll { it.isEmpty() }
-        val oldest = requests.values.flatMap { it.values }.minOfOrNull { it.lastActive }
+        val oldest = requests.values.flatMap { it.values }.minOrNull()
         val next = if (oldest != null) oldest + STUCK_REQUEST_MS else idleSince + IDLE_DELAY_MS
         if (oldest == null && now >= next) {
-            release("idle")
+            release()
             return
         }
-        acquire(context, "activity")
+        acquire(context)
         handler.postDelayed(recheck, (next - now).coerceAtLeast(0L) + 50L)
     }
 
-    private fun acquire(context: Context, why: String) {
+    private fun acquire(context: Context) {
         if (lock?.isHeld == true) return
         try {
             val held = lock ?: (context.getSystemService(Context.POWER_SERVICE) as PowerManager)
@@ -147,13 +136,12 @@ object WakeLockKeeper {
                     lock = it
                 }
             held.acquire()
-            WakeLockLog.lockChanged(true, why)
         } catch (e: RuntimeException) {
             Log.e(TAG, "Wake lock could not be taken", e)
         }
     }
 
-    private fun release(why: String) {
+    private fun release() {
         val held = lock ?: return
         lock = null
         try {
@@ -161,7 +149,6 @@ object WakeLockKeeper {
         } catch (e: RuntimeException) {
             Log.w(TAG, "Wake lock release failed", e)
         }
-        WakeLockLog.lockChanged(false, why)
     }
 }
 
@@ -174,14 +161,13 @@ object WakeLockKeeper {
  * document that has since been replaced can be told apart.
  */
 class BusyPageBridge {
-    val name = "Page ${nextNumber()}"
     private val documents = HashSet<String>()
     private var closed = false
 
     @JavascriptInterface
-    fun started(document: String, request: String, path: String) = synchronized(WakeLockKeeper) {
+    fun started(document: String, request: String) = synchronized(WakeLockKeeper) {
         if (!closed && document in documents) {
-            WakeLockKeeper.started(this, "$document/$request", path.take(120))
+            WakeLockKeeper.started(this, "$document/$request")
         }
     }
 
@@ -190,8 +176,8 @@ class BusyPageBridge {
         WakeLockKeeper.active(this, "$document/$request")
 
     @JavascriptInterface
-    fun ended(document: String, request: String, how: String) =
-        WakeLockKeeper.ended(this, "$document/$request", how.take(12))
+    fun ended(document: String, request: String) =
+        WakeLockKeeper.ended(this, "$document/$request")
 
     /** An id for the document about to be asked to report. */
     fun newDocument(): String = synchronized(WakeLockKeeper) {
@@ -202,7 +188,7 @@ class BusyPageBridge {
     fun showing(document: String) = synchronized(WakeLockKeeper) {
         documents.clear()
         if (document.isNotEmpty()) documents.add(document)
-        WakeLockKeeper.keepOnly(this, "page left") { it.startsWith("$document/") }
+        WakeLockKeeper.keepOnly(this) { it.startsWith("$document/") }
     }
 
     fun hasRequests(): Boolean = WakeLockKeeper.hasRequests(this)
@@ -211,11 +197,6 @@ class BusyPageBridge {
     fun close() = synchronized(WakeLockKeeper) {
         closed = true
         documents.clear()
-        WakeLockKeeper.keepOnly(this, "tab closed") { false }
-    }
-
-    private companion object {
-        private var count = 0
-        @Synchronized private fun nextNumber() = ++count
+        WakeLockKeeper.keepOnly(this) { false }
     }
 }
