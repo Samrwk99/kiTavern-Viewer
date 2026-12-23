@@ -5,4 +5,6 @@
     <item name="kitavern_page_tab" type="id" />
     <!-- The page's side of the download bridge (BlobPageBridge). -->
     <item name="kitavern_blob_bridge" type="id" />
+    <!-- How the page reports its open requests (BusyPageBridge). -->
+    <item name="kitavern_busy_bridge" type="id" />
 </resources>

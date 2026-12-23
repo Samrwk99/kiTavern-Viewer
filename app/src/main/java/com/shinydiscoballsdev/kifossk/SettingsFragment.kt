@@ -33,6 +33,7 @@ class SettingsFragment : Fragment() {
     private lateinit var switchScreenOn: SwitchCompat
     private lateinit var switchKeepAlive: SwitchCompat
     private lateinit var switchKeepPageAfterSwipe: SwitchCompat
+    private lateinit var switchSleepWhenIdle: SwitchCompat
     private lateinit var switchShowNotification: SwitchCompat
     private lateinit var switchMultipleTabs: SwitchCompat
     private lateinit var switchCompactTabs: SwitchCompat
@@ -145,6 +146,9 @@ class SettingsFragment : Fragment() {
         switchScreenOn = view.findViewById(R.id.switchScreenOn)
         switchKeepAlive = view.findViewById(R.id.switchKeepAlive)
         switchKeepPageAfterSwipe = view.findViewById(R.id.switchKeepPageAfterSwipe)
+        switchSleepWhenIdle = view.findViewById(R.id.switchSleepWhenIdle)
+        // Test build only.
+        view.findViewById<View>(R.id.buttonWakeLockLog).setOnClickListener { showWakeLockLog(it.context) }
         switchShowNotification = view.findViewById(R.id.switchShowNotification)
         switchMultipleTabs = view.findViewById(R.id.switchMultipleTabs)
         switchCompactTabs = view.findViewById(R.id.switchCompactTabs)
@@ -167,13 +171,16 @@ class SettingsFragment : Fragment() {
         switchKeepAlive.isChecked = KioskPrefs.getKeepAlive(ctx)
         switchKeepPageAfterSwipe.isChecked = KioskPrefs.getKeepPageAfterSwipe(ctx)
         switchKeepPageAfterSwipe.isEnabled = switchKeepAlive.isChecked
+        switchSleepWhenIdle.isChecked = KioskPrefs.getSleepWhenIdle(ctx)
+        switchSleepWhenIdle.isEnabled = switchKeepAlive.isChecked
         switchShowNotification.isChecked = KioskPrefs.getShowNotification(ctx)
         switchAutoFocusChatInput.isChecked = KioskPrefs.getAutoFocusChatInput(ctx)
 
         switchKeepAlive.setOnCheckedChangeListener { _, enabled ->
             KioskPrefs.setKeepAlive(ctx, enabled)
-            // Keeping the page needs Keep Alive; its own setting is kept as is.
+            // These need Keep Alive; their own settings are kept as they are.
             switchKeepPageAfterSwipe.isEnabled = enabled
+            switchSleepWhenIdle.isEnabled = enabled
             if (enabled) {
                 KeepAliveService.start(ctx)
             } else {
@@ -184,6 +191,12 @@ class SettingsFragment : Fragment() {
 
         switchKeepPageAfterSwipe.setOnCheckedChangeListener { _, enabled ->
             KioskPrefs.setKeepPageAfterSwipe(ctx, enabled)
+        }
+        switchSleepWhenIdle.setOnCheckedChangeListener { _, enabled ->
+            KioskPrefs.setSleepWhenIdle(ctx, enabled)
+            WakeLockKeeper.onSettingChanged()
+            // Has the open pages report their requests from now on.
+            onSettingsChanged?.invoke()
         }
 
         switchMultipleTabs.isChecked = KioskPrefs.getMultipleTabs(ctx)
@@ -316,6 +329,22 @@ class SettingsFragment : Fragment() {
         tabsPage?.setBackgroundColor(background)
         updateBatteryStatus(ctx)
         refreshTabs()
+    }
+
+    // Test build only: what kept the phone awake.
+    private fun showWakeLockLog(ctx: Context) {
+        val log = WakeLockLog.text()
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(ctx)
+            .setTitle("Wake lock log")
+            .setMessage(log)
+            .setPositiveButton("Copy") { _, _ ->
+                (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("Wake lock log", log))
+            }
+            .setNeutralButton("Clear") { _, _ -> WakeLockLog.clear() }
+            .setNegativeButton("Close", null)
+            .show()
+        dialog.findViewById<TextView>(android.R.id.message)?.textSize = 12f
     }
 
     /**

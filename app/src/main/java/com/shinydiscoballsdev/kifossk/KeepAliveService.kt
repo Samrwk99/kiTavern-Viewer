@@ -10,7 +10,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 
@@ -18,7 +17,8 @@ import androidx.core.app.NotificationCompat
  * Long-lived, user-enabled foreground service. Its lifetime is governed by the
  * Keep Alive preference, not by MainActivity's lifecycle or notification detail
  * preference. It deliberately does not own the WebView: Android WebView instances
- * need an Activity context and UI attachment.
+ * need an Activity context and UI attachment. WakeLockKeeper decides when its
+ * wake lock is held.
  */
 class KeepAliveService : Service() {
 
@@ -51,8 +51,6 @@ class KeepAliveService : Service() {
         }
     }
 
-    private var wakeLock: PowerManager.WakeLock? = null
-
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -61,7 +59,7 @@ class KeepAliveService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // START_STICKY can restart the service with a null Intent. Always re-read the setting.
         if (!KioskPrefs.getKeepAlive(this)) {
-            releaseWakeLock()
+            WakeLockKeeper.onServiceStopped()
             stopForeground(Service.STOP_FOREGROUND_REMOVE)
             stopSelfResult(startId)
             return START_NOT_STICKY
@@ -79,10 +77,10 @@ class KeepAliveService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-            acquireWakeLock()
+            WakeLockKeeper.onServiceRunning(this)
         } catch (e: Exception) {
             Log.e(TAG, "Could not promote keep-alive service to foreground", e)
-            releaseWakeLock()
+            WakeLockKeeper.onServiceStopped()
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -124,31 +122,8 @@ class KeepAliveService : Service() {
         return builder.build()
     }
 
-    private fun acquireWakeLock() {
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val lock = wakeLock ?: powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "$packageName:KeepAlive"
-        ).also { wakeLock = it }
-        lock.setReferenceCounted(false)
-        if (!lock.isHeld) {
-            // Intentionally held only while the user enables Keep Alive. This increases battery use.
-            lock.acquire()
-        }
-    }
-
-    private fun releaseWakeLock() {
-        try {
-            wakeLock?.let { if (it.isHeld) it.release() }
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Wake lock release failed", e)
-        } finally {
-            wakeLock = null
-        }
-    }
-
     override fun onDestroy() {
-        releaseWakeLock()
+        WakeLockKeeper.onServiceStopped()
         super.onDestroy()
     }
 
